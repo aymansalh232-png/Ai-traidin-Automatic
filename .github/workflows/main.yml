@@ -1,28 +1,54 @@
-name: AymanTraderBTC - Historical Data
+name: AYMAN TRADER BTC - Historical Data
 
 on:
   workflow_dispatch:
 
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: read
+
 jobs:
-  download-data:
+  download-and-validate:
+
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout
+
+      # =================================
+      # 1. GET PROJECT
+      # =================================
+
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      # =================================
+      # 2. PYTHON
+      # =================================
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+
+      # =================================
+      # 3. INSTALL LIBRARIES
+      # =================================
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Download BTC Historical Data
+      # =================================
+      # 4. DOWNLOAD CTRADER DATA
+      # =================================
+
+      - name: Download historical data
         env:
           CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID }}
           CTRADER_CLIENT_SECRET: ${{ secrets.CTRADER_CLIENT_SECRET }}
@@ -32,10 +58,46 @@ jobs:
         run: |
           python data_feed.py
 
-      - name: Upload Historical Data
+      # =================================
+      # 5. VALIDATE DATA
+      # =================================
+
+      - name: Validate historical data
+        run: |
+          python data_validator.py
+
+      # =================================
+      # 6. UPLOAD DATA
+      # =================================
+
+      - name: Upload historical data
+        if: always()
         uses: actions/upload-artifact@v4
+
         with:
-          name: BITCOIN-Historical-Data
-          path: data/
-          if-no-files-found: error
+          name: AYMAN-BTC-Historical-Data
+          path: |
+            data/*.csv
+          if-no-files-found: warn
           retention-days: 30
+
+      # =================================
+      # 7. SUMMARY
+      # =================================
+
+      - name: Job summary
+        if: always()
+        run: |
+          echo "## AYMAN TRADER BTC" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Historical data download and validation results." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ -f data/validation_report.csv ]; then
+            echo "### Validation Report" >> $GITHUB_STEP_SUMMARY
+            echo '```csv' >> $GITHUB_STEP_SUMMARY
+            cat data/validation_report.csv >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Validation report not available." >> $GITHUB_STEP_SUMMARY
+          fi
