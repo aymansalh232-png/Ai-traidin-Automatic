@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import pandas as pd
 
 from datetime import datetime, timedelta, timezone
@@ -16,41 +17,94 @@ from ctrader_open_api import (
 from ctrader_open_api.messages import OpenApiMessages_pb2 as OA
 
 
+# ==========================================
+# AYMAN TRADER BTC
+# HISTORICAL DATA ENGINE
+# ==========================================
+
 CLIENT_ID = os.getenv("CTRADER_CLIENT_ID")
 CLIENT_SECRET = os.getenv("CTRADER_CLIENT_SECRET")
 ACCESS_TOKEN = os.getenv("CTRADER_ACCESS_TOKEN")
 ACCOUNT_ID = os.getenv("CTRADER_ACCOUNT_ID")
 SYMBOL_ID = os.getenv("CTRADER_SYMBOL_ID")
 
+SYMBOL_NAME = "BITCOIN"
 HISTORY_DAYS = 30
+MAX_BARS = 5000
 
+# cTrader official timeframe enum values
 TIMEFRAMES = {
-    "M1": OA.ProtoOATrendbarPeriod.M1,
-    "M5": OA.ProtoOATrendbarPeriod.M5,
-    "M15": OA.ProtoOATrendbarPeriod.M15,
-    "H1": OA.ProtoOATrendbarPeriod.H1,
+    "M1": 1,
+    "M5": 5,
+    "M15": 7,
+    "H1": 9,
 }
 
 client = None
+
 pending = []
 current_timeframe = None
-downloaded = {}
 
+downloaded = {}
+request_started = False
+
+
+# ==========================================
+# VALIDATE CONFIGURATION
+# ==========================================
+
+def validate_config():
+
+    required = {
+        "CTRADER_CLIENT_ID": CLIENT_ID,
+        "CTRADER_CLIENT_SECRET": CLIENT_SECRET,
+        "CTRADER_ACCESS_TOKEN": ACCESS_TOKEN,
+        "CTRADER_ACCOUNT_ID": ACCOUNT_ID,
+        "CTRADER_SYMBOL_ID": SYMBOL_ID,
+    }
+
+    missing = [
+        name for name, value in required.items()
+        if not value
+    ]
+
+    if missing:
+        raise ValueError(
+            "Missing GitHub Secrets: " + ", ".join(missing)
+        )
+
+
+# ==========================================
+# SEND MESSAGE
+# ==========================================
 
 def send(message):
+
     client.send(message)
 
 
+# ==========================================
+# REQUEST HISTORICAL DATA
+# ==========================================
+
 def request_next():
+
     global current_timeframe
+    global request_started
 
     if not pending:
-        print("\n========== DOWNLOAD COMPLETE ==========")
+
+        print("\n====================================")
+        print("HISTORICAL DATA DOWNLOAD FINISHED")
+        print("====================================")
 
         for timeframe, df in downloaded.items():
+
             print(
                 f"{timeframe}: {len(df)} candles"
             )
+
+        print("\nFiles saved successfully.")
 
         reactor.stop()
         return
@@ -58,72 +112,190 @@ def request_next():
     current_timeframe = pending.pop(0)
 
     now = datetime.now(timezone.utc)
-    start = now - timedelta(days=HISTORY_DAYS)
+
+    start = now - timedelta(
+        days=HISTORY_DAYS
+    )
 
     request = OA.ProtoOAGetTrendbarsReq()
 
-    request.ctidTraderAccountId = int(ACCOUNT_ID)
-    request.symbolId = int(SYMBOL_ID)
-    request.period = TIMEFRAMES[current_timeframe]
-
-    request.fromTimestamp = int(start.timestamp() * 1000)
-    request.toTimestamp = int(now.timestamp() * 1000)
-
-    print(
-        f"[REQUEST] BITCOIN {current_timeframe}"
+    request.ctidTraderAccountId = int(
+        ACCOUNT_ID
     )
+
+    request.symbolId = int(
+        SYMBOL_ID
+    )
+
+    request.period = TIMEFRAMES[
+        current_timeframe
+    ]
+
+    request.fromTimestamp = int(
+        start.timestamp() * 1000
+    )
+
+    request.toTimestamp = int(
+        now.timestamp() * 1000
+    )
+
+    request.count = MAX_BARS
+
+    print("\n------------------------------------")
+    print("[REQUEST]", SYMBOL_NAME)
+    print("[TIMEFRAME]", current_timeframe)
+    print("[PERIOD]", TIMEFRAMES[current_timeframe])
+    print("------------------------------------")
+
+    request_started = True
 
     send(request)
 
 
+# ==========================================
+# PROCESS HISTORICAL BARS
+# ==========================================
+
 def save_data(response):
+
+    global request_started
+
+    timeframe = current_timeframe
+
     rows = []
 
     for bar in response.trendbar:
 
-        low = bar.low / 100000.0
+        low_raw = bar.low
+
+        open_raw = low_raw + bar.deltaOpen
+        high_raw = low_raw + bar.deltaHigh
+        close_raw = low_raw + bar.deltaClose
 
         rows.append({
+
             "timestamp": pd.to_datetime(
                 bar.utcTimestampInMinutes,
                 unit="m",
                 utc=True
             ),
-            "open": (bar.low + bar.deltaOpen) / 100000.0,
-            "high": (bar.low + bar.deltaHigh) / 100000.0,
-            "low": low,
-            "close": (bar.low + bar.deltaClose) / 100000.0,
-            "volume": bar.volume
+
+            "open": round(
+                open_raw / 100000.0,
+                2
+            ),
+
+            "high": round(
+                high_raw / 100000.0,
+                2
+            ),
+
+            "low": round(
+                low_raw / 100000.0,
+                2
+            ),
+
+            "close": round(
+                close_raw / 100000.0,
+                2
+            ),
+
+            "volume": int(
+                bar.volume
+            ),
+
         })
 
     if not rows:
+
         print(
-            f"[WARNING] No data for {current_timeframe}"
+            "[WARNING] No candles received:",
+            timeframe
         )
+
+        downloaded[timeframe] = pd.DataFrame()
+
+        request_started = False
+
+        request_next()
         return
 
     df = pd.DataFrame(rows)
 
-    df = (
-        df.drop_duplicates(subset=["timestamp"])
-        .sort_values("timestamp")
-        .reset_index(drop=True)
+    df = df.drop_duplicates(
+        subset=["timestamp"]
     )
 
-    os.makedirs("data", exist_ok=True)
+    df = df.sort_values(
+        "timestamp"
+    )
+
+    df = df.reset_index(
+        drop=True
+    )
+
+    # Remove invalid prices
+    df = df[
+        (df["open"] > 0) &
+        (df["high"] > 0) &
+        (df["low"] > 0) &
+        (df["close"] > 0)
+    ]
+
+    # Validate candle structure
+    df = df[
+        (df["high"] >= df["low"]) &
+        (df["high"] >= df["open"]) &
+        (df["high"] >= df["close"]) &
+        (df["low"] <= df["open"]) &
+        (df["low"] <= df["close"])
+    ]
+
+    os.makedirs(
+        "data",
+        exist_ok=True
+    )
 
     filename = (
-        f"data/BITCOIN_{current_timeframe}.csv"
+        f"data/BITCOIN_{timeframe}.csv"
     )
 
-    df.to_csv(filename, index=False)
-
-    downloaded[current_timeframe] = df
-
-    print(
-        f"[SAVED] {filename} | {len(df)} candles"
+    df.to_csv(
+        filename,
+        index=False
     )
 
+    downloaded[timeframe] = df
+
+    print("\n[SAVED]", filename)
+
+    print("[CANDLES]", len(df))
+
+    if not df.empty:
+
+        print(
+            "[FIRST]",
+            df.iloc[0]["timestamp"]
+        )
+
+        print(
+            "[LAST]",
+            df.iloc[-1]["timestamp"]
+        )
+
+        print(
+            "[LAST PRICE]",
+            df.iloc[-1]["close"]
+        )
+
+    request_started = False
+
+    request_next()
+
+
+# ==========================================
+# CONNECTION CALLBACK
+# ==========================================
 
 def on_connected(_client):
 
@@ -132,16 +304,23 @@ def on_connected(_client):
     request = OA.ProtoOAApplicationAuthReq()
 
     request.clientId = CLIENT_ID
+
     request.clientSecret = CLIENT_SECRET
 
     send(request)
 
 
+# ==========================================
+# MESSAGE CALLBACK
+# ==========================================
+
 def on_message(_client, message):
 
     try:
+
         payload = Protobuf.extract(message)
 
+        # Application authentication
         if isinstance(
             payload,
             OA.ProtoOAApplicationAuthRes
@@ -159,34 +338,57 @@ def on_message(_client, message):
 
             send(request)
 
-        elif isinstance(
+            return
+
+        # Account authentication
+        if isinstance(
             payload,
             OA.ProtoOAAccountAuthRes
         ):
 
             print("[OK] Demo account authorized")
 
-            pending.extend(TIMEFRAMES.keys())
+            print("[SYMBOL]", SYMBOL_NAME)
+
+            print("[SYMBOL ID]", SYMBOL_ID)
+
+            pending.extend(
+                TIMEFRAMES.keys()
+            )
 
             request_next()
 
-        elif isinstance(
+            return
+
+        # Historical data response
+        if isinstance(
             payload,
             OA.ProtoOAGetTrendbarsRes
         ):
 
+            print(
+                "[RECEIVED]",
+                len(payload.trendbar),
+                "candles"
+            )
+
             save_data(payload)
 
-            request_next()
+            return
 
-        elif isinstance(
+        # API error
+        if isinstance(
             payload,
             OA.ProtoOAErrorRes
         ):
 
-            print("[CTRADER ERROR]", payload)
+            print("\n[CTRADER ERROR]")
+
+            print(payload)
 
             reactor.stop()
+
+            return
 
     except Exception as error:
 
@@ -198,32 +400,27 @@ def on_message(_client, message):
         reactor.stop()
 
 
+# ==========================================
+# DISCONNECTION CALLBACK
+# ==========================================
+
+def on_disconnected(_client, reason):
+
+    print("[DISCONNECTED]", reason)
+
+    if reactor.running:
+        reactor.stop()
+
+
+# ==========================================
+# MAIN
+# ==========================================
+
 def main():
 
     global client
 
-    required = [
-        CLIENT_ID,
-        CLIENT_SECRET,
-        ACCESS_TOKEN,
-        ACCOUNT_ID,
-        SYMBOL_ID
-    ]
-
-    if not all(required):
-        raise ValueError(
-            "Missing cTrader configuration"
-        )
-
-    client = Client(
-        EndPoints.PROTOBUF_DEMO_HOST,
-        EndPoints.PROTOBUF_PORT,
-        TcpProtocol
-    )
-
-    client.setConnectedCallback(on_connected)
-
-    client.setMessageReceivedCallback(on_message)
+    validate_config()
 
     print("====================================")
     print("       AYMAN TRADER BTC")
@@ -232,17 +429,53 @@ def main():
 
     print("[SYMBOL] BITCOIN")
     print("[SYMBOL ID]", SYMBOL_ID)
-    print("[HISTORY]", HISTORY_DAYS, "days")
+
+    print("[ACCOUNT]", ACCOUNT_ID)
+
+    print("[HISTORY DAYS]", HISTORY_DAYS)
+
+    print("[TIMEFRAMES]", list(TIMEFRAMES.keys()))
+
+    print("====================================")
+
+    client = Client(
+        EndPoints.PROTOBUF_DEMO_HOST,
+        EndPoints.PROTOBUF_PORT,
+        TcpProtocol
+    )
+
+    client.setConnectedCallback(
+        on_connected
+    )
+
+    client.setDisconnectedCallback(
+        on_disconnected
+    )
+
+    client.setMessageReceivedCallback(
+        on_message
+    )
+
+    print("[STARTING] Connecting to cTrader...")
 
     client.startService()
 
     reactor.run()
 
 
+# ==========================================
+# ENTRY POINT
+# ==========================================
+
 if __name__ == "__main__":
 
     try:
+
         main()
+
+    except KeyboardInterrupt:
+
+        print("[STOPPED]")
 
     except Exception as error:
 
