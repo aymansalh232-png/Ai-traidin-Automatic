@@ -13,18 +13,11 @@ ACCOUNT_ID = os.getenv("CTRADER_ACCOUNT_ID")
 client = None
 
 
-def send(message):
-    client.send(message)
-
-
 def on_connected(_client):
-    print("[CONNECTED] cTrader Demo")
-
     req = OA.ProtoOAApplicationAuthReq()
     req.clientId = CLIENT_ID
     req.clientSecret = CLIENT_SECRET
-
-    send(req)
+    client.send(req)
 
 
 def on_message(_client, message):
@@ -32,44 +25,28 @@ def on_message(_client, message):
         payload = Protobuf.extract(message)
 
         if isinstance(payload, OA.ProtoOAApplicationAuthRes):
-            print("[OK] Application authorized")
-
             req = OA.ProtoOAAccountAuthReq()
             req.ctidTraderAccountId = int(ACCOUNT_ID)
             req.accessToken = ACCESS_TOKEN
-
-            send(req)
+            client.send(req)
 
         elif isinstance(payload, OA.ProtoOAAccountAuthRes):
-            print("[OK] Demo account authorized")
-
-            req = OA.ProtoOASymbolsListReq()
+            req = OA.ProtoOASymbolByIdReq()
             req.ctidTraderAccountId = int(ACCOUNT_ID)
+            req.symbolId.append(1310)
+            client.send(req)
 
-            send(req)
-
-        elif isinstance(payload, OA.ProtoOASymbolsListRes):
-            print("\n========== BTC SYMBOLS ==========")
-
-            found = False
+        elif isinstance(payload, OA.ProtoOASymbolByIdRes):
+            print("\n===== BITCOIN DETAILS =====")
 
             for symbol in payload.symbol:
-                name = symbol.symbolName.upper()
+                print(symbol)
 
-                if "BTC" in name or "BITCOIN" in name:
-                    print("Name:", symbol.symbolName)
-                    print("Symbol ID:", symbol.symbolId)
-                    print("--------------------------")
-                    found = True
-
-            if not found:
-                print("No BTC symbols found.")
-
-            print("=================================")
+            print("===========================")
             reactor.stop()
 
         elif isinstance(payload, OA.ProtoOAErrorRes):
-            print("[CTRADER ERROR]", payload)
+            print("[ERROR]", payload)
             reactor.stop()
 
     except Exception as error:
@@ -97,8 +74,7 @@ def main():
     client.setConnectedCallback(on_connected)
     client.setMessageReceivedCallback(on_message)
 
-    print("[STARTING] Finding BTCUSD Symbol ID...")
-
+    print("[STARTING] Checking Bitcoin symbol...")
     client.startService()
     reactor.run()
 
