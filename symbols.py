@@ -8,6 +8,7 @@ from ctrader_open_api.messages import OpenApiMessages_pb2 as OA
 CLIENT_ID = os.getenv("CTRADER_CLIENT_ID")
 CLIENT_SECRET = os.getenv("CTRADER_CLIENT_SECRET")
 ACCESS_TOKEN = os.getenv("CTRADER_ACCESS_TOKEN")
+ACCOUNT_ID = os.getenv("CTRADER_ACCOUNT_ID")
 
 client = None
 
@@ -33,27 +34,38 @@ def on_message(_client, message):
         if isinstance(payload, OA.ProtoOAApplicationAuthRes):
             print("[OK] Application authorized")
 
-            req = OA.ProtoOAGetAccountListByAccessTokenReq()
+            req = OA.ProtoOAAccountAuthReq()
+            req.ctidTraderAccountId = int(ACCOUNT_ID)
             req.accessToken = ACCESS_TOKEN
 
             send(req)
 
-        elif isinstance(payload, OA.ProtoOAGetAccountListByAccessTokenRes):
+        elif isinstance(payload, OA.ProtoOAAccountAuthRes):
+            print("[OK] Demo account authorized")
 
-            print("\n========== ACCOUNTS ==========")
+            req = OA.ProtoOASymbolsListReq()
+            req.ctidTraderAccountId = int(ACCOUNT_ID)
 
-            accounts = payload.ctidTraderAccount
+            send(req)
 
-            for account in accounts:
-                print("Account ID:", account.ctidTraderAccountId)
-                print("Live:", account.isLive)
-                print("------------------------------")
+        elif isinstance(payload, OA.ProtoOASymbolsListRes):
+            print("\n========== BTC SYMBOLS ==========")
 
-            if not accounts:
-                print("No authorized accounts found.")
+            found = False
 
-            print("==============================")
+            for symbol in payload.symbol:
+                name = symbol.symbolName.upper()
 
+                if "BTC" in name or "BITCOIN" in name:
+                    print("Name:", symbol.symbolName)
+                    print("Symbol ID:", symbol.symbolId)
+                    print("--------------------------")
+                    found = True
+
+            if not found:
+                print("No BTC symbols found.")
+
+            print("=================================")
             reactor.stop()
 
         elif isinstance(payload, OA.ProtoOAErrorRes):
@@ -68,8 +80,13 @@ def on_message(_client, message):
 def main():
     global client
 
-    if not all([CLIENT_ID, CLIENT_SECRET, ACCESS_TOKEN]):
-        raise ValueError("Missing cTrader GitHub Secrets")
+    if not all([
+        CLIENT_ID,
+        CLIENT_SECRET,
+        ACCESS_TOKEN,
+        ACCOUNT_ID
+    ]):
+        raise ValueError("Missing GitHub Secrets")
 
     client = Client(
         EndPoints.PROTOBUF_DEMO_HOST,
@@ -80,7 +97,7 @@ def main():
     client.setConnectedCallback(on_connected)
     client.setMessageReceivedCallback(on_message)
 
-    print("[STARTING] Connecting...")
+    print("[STARTING] Finding BTCUSD Symbol ID...")
 
     client.startService()
     reactor.run()
