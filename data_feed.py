@@ -1,110 +1,248 @@
-import yfinance as yf
+import os
+import sys
+import time
 import pandas as pd
 
+from datetime import datetime, timedelta, timezone
 
-class BTCDataFeed:
+from twisted.internet import reactor
+from ctrader_open_api import Client, TcpProtocol, Protobuf, EndPoints
+from ctrader_open_api.messages import OpenApiMessages_pb2 as OA
 
-    def __init__(self, symbol="BTC-USD"):
-        self.symbol = symbol
 
-    def get_data(self, interval, period):
+# ==========================================
+# AYMAN TRADER BTC - CTRADER DATA FEED
+# ==========================================
 
-        try:
-            data = yf.download(
-                tickers=self.symbol,
-                interval=interval,
-                period=period,
-                progress=False,
-                auto_adjust=True
-            )
+CLIENT_ID = os.getenv("CTRADER_CLIENT_ID")
+CLIENT_SECRET = os.getenv("CTRADER_CLIENT_SECRET")
+ACCESS_TOKEN = os.getenv("CTRADER_ACCESS_TOKEN")
+ACCOUNT_ID = os.getenv("CTRADER_ACCOUNT_ID")
 
-            if data.empty:
-                raise ValueError(
-                    f"No data available for {interval}"
-                )
+SYMBOL_ID = os.getenv("CTRADER_SYMBOL_ID")
 
-            # Handle multi-index columns
-            if isinstance(data.columns, pd.MultiIndex):
-                data.columns = data.columns.get_level_values(0)
+HOST = EndPoints.PROTOBUF_DEMO_HOST
+PORT = EndPoints.PROTOBUF_PORT
 
-            data.columns = [
-                str(col).lower()
-                for col in data.columns
-            ]
+TIMEFRAMES = {
+    "M1": OA.ProtoOATrendbarPeriod.M1,
+    "M5": OA.ProtoOATrendbarPeriod.M5,
+    "M15": OA.ProtoOATrendbarPeriod.M15,
+    "H1": OA.ProtoOATrendbarPeriod.H1,
+}
 
-            required = [
-                "open",
-                "high",
-                "low",
-                "close"
-            ]
+DAYS_HISTORY = 30
 
-            data = data.dropna(
-                subset=required
-            )
+client = None
+authenticated = False
+account_authenticated = False
+pending_timeframes = []
+all_data = {}
 
-            return data
 
-        except Exception as error:
+def validate_config():
+    required = {
+        "CTRADER_CLIENT_ID": CLIENT_ID,
+        "CTRADER_CLIENT_SECRET": CLIENT_SECRET,
+        "CTRADER_ACCESS_TOKEN": ACCESS_TOKEN,
+        "CTRADER_ACCOUNT_ID": ACCOUNT_ID,
+        "CTRADER_SYMBOL_ID": SYMBOL_ID,
+    }
 
-            print(
-                f"Data error ({interval}): {error}"
-            )
+    missing = [key for key, value in required.items() if not value]
 
-            return None
+    if missing:
+        raise ValueError(
+            "Missing configuration: " + ", ".join(missing)
+        )
 
-    def get_all_timeframes(self):
 
-        print("Downloading BTC historical data...")
+def send_message(message):
+    client.send(message)
 
-        data = {
 
-            "1H": self.get_data(
-                "1h",
-                "730d"
+def request_history(timeframe):
+    period = TIMEFRAMES[timeframe]
+
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(days=DAYS_HISTORY)
+
+    request = OA.ProtoOAGetTrendbarsReq()
+
+    request.ctidTraderAccountId = int(ACCOUNT_ID)
+    request.symbolId = int(SYMBOL_ID)
+    request.period = period
+    request.fromTimestamp = int(start.timestamp() * 1000)
+    request.toTimestamp = int(now.timestamp() * 1000)
+
+    print(f"[REQUEST] BTCUSD {timeframe}")
+
+    send_message(request)
+
+
+def save_bars(message, timeframe):
+    rows = []
+
+    for bar in message.trendbar:
+        low = bar.low / 100000.0
+
+        rows.append({
+            "timestamp": pd.to_datetime(
+                bar.utcTimestampInMinutes,
+                unit="m",
+                utc=True
             ),
+            "open": (bar.low + bar.deltaOpen) / 100000.0,
+            "high": (bar.low + bar.deltaHigh) / 100000.0,
+            "low": low,
+            "close": (bar.low + bar.deltaClose) / 100000.0,
+            "volume": getattr(bar, "volume", 0),
+        })
 
-            "15M": self.get_data(
-                "15m",
-                "60d"
-            ),
+    if not rows:
+        print(f"[WARNING] No bars received for {timeframe}")
+        return
 
-            "5M": self.get_data(
-                "5m",
-                "60d"
-            ),
+    df = pd.DataFrame(rows)
 
-            "1M": self.get_data(
-                "1m",
-                "7d"
-            )
+    df = (
+        df.drop_duplicates(subset=["timestamp"])
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
 
-        }
+    os.makedirs("data", exist_ok=True)
 
-        for timeframe, df in data.items():
+    filename = f"data/BTCUSD_{timeframe}.csv"
 
-            if df is None:
-                print(f"{timeframe}: FAILED")
-            else:
-                print(
-                    f"{timeframe}: {len(df)} candles"
-                )
+    df.to_csv(filename, index=False)
 
-        return data
+    all_data[timeframe] = df
+
+    print(
+        f"[SAVED] {timeframe}: {len(df)} candles -> {filename}"
+    )
+
+
+def on_connected(_client):
+    print("[CONNECTED] cTrader Demo")
+
+    request = OA.ProtoOAApplicationAuthReq()
+    request.clientId = CLIENT_ID
+    request.clientSecret = CLIENT_SECRET
+
+    send_message(request)
+
+
+def on_disconnected(_client, reason):
+    print("[DISCONNECTED]", reason)
+
+
+def on_error(_client, error):
+    print("[ERROR]", error)
+
+
+def on_message_received(_client, message):
+    global authenticated
+    global account_authenticated
+
+    try:
+        payload = Protobuf.extract(message)
+
+        if isinstance(payload, OA.ProtoOAApplicationAuthRes):
+            authenticated = True
+
+            print("[OK] APPLICATION AUTHORIZED")
+
+            request = OA.ProtoOAAccountAuthReq()
+            request.ctidTraderAccountId = int(ACCOUNT_ID)
+            request.accessToken = ACCESS_TOKEN
+
+            send_message(request)
+
+            return
+
+        if isinstance(payload, OA.ProtoOAAccountAuthRes):
+            account_authenticated = True
+
+            print("[OK] DEMO ACCOUNT AUTHORIZED")
+
+            pending_timeframes.extend(TIMEFRAMES.keys())
+
+            request_next_timeframe()
+
+            return
+
+        if isinstance(payload, OA.ProtoOAGetTrendbarsRes):
+            timeframe = current_timeframe[0]
+
+            save_bars(payload, timeframe)
+
+            request_next_timeframe()
+
+            return
+
+        if isinstance(payload, OA.ProtoOAErrorRes):
+            print("[CTRADER ERROR]", payload)
+
+            reactor.stop()
+
+    except Exception as error:
+        print("[PROCESSING ERROR]", repr(error))
+        reactor.stop()
+
+
+current_timeframe = [None]
+
+
+def request_next_timeframe():
+    if not pending_timeframes:
+        print("\n================================")
+        print("HISTORICAL DATA DOWNLOAD FINISHED")
+        print("================================")
+
+        for name, df in all_data.items():
+            print(f"{name}: {len(df)} candles")
+
+        reactor.stop()
+        return
+
+    timeframe = pending_timeframes.pop(0)
+    current_timeframe[0] = timeframe
+
+    request_history(timeframe)
+
+
+def main():
+    global client
+
+    validate_config()
+
+    print("================================")
+    print("      AYMAN TRADER BTC")
+    print("      CTRADER DATA FEED")
+    print("================================")
+
+    client = Client(HOST, PORT, TcpProtocol)
+
+    client.setConnectedCallback(on_connected)
+    client.setDisconnectedCallback(on_disconnected)
+    client.setMessageReceivedCallback(on_message_received)
+
+    print("[STARTING] Connecting to cTrader Demo...")
+
+    client.startService()
+
+    reactor.run()
 
 
 if __name__ == "__main__":
+    try:
+        main()
 
-    feed = BTCDataFeed()
+    except KeyboardInterrupt:
+        print("Stopped by user.")
 
-    candles = feed.get_all_timeframes()
-
-    for timeframe, df in candles.items():
-
-        if df is not None:
-
-            df.to_csv(
-                f"BTCUSD_{timeframe}.csv"
-            )
-
-    print("Download completed.")
+    except Exception as error:
+        print("[FATAL ERROR]", repr(error))
+        sys.exit(1)
