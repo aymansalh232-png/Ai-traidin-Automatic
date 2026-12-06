@@ -1,5 +1,6 @@
 """
 Backtest for AYMAN TRADER.
+Downloads data directly from cTrader Open API.
 """
 import argparse
 import bisect
@@ -32,95 +33,6 @@ def fmt_ts(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
-# ======================================================================
-# CSV I/O — accepts multiple file naming conventions and column names
-# ======================================================================
-def get_candidates(tf):
-    """Return possible CSV filenames for a given timeframe."""
-    if tf == "1H":
-        return ["1H.csv", "H1.csv", "BITCOIN_H1.csv", "BITCOIN_1H.csv"]
-    if tf == "1M":
-        return ["1M.csv", "M1.csv", "BITCOIN_M1.csv", "BITCOIN_1M.csv"]
-    m = tf.replace("M", "")
-    return ["%s.csv" % tf, "M%s.csv" % m, "BITCOIN_M%s.csv" % m, "BITCOIN_%s.csv" % tf]
-
-
-def save_csv(directory, tf, bars):
-    os.makedirs(directory, exist_ok=True)
-    with open(os.path.join(directory, "%s.csv" % tf), "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["t", "o", "h", "l", "c"])
-        for b in bars:
-            w.writerow([b["t"], "%.5f" % b["o"], "%.5f" % b["h"], "%.5f" % b["l"], "%.5f" % b["c"]])
-
-
-def _parse_time(val):
-    val = str(val).strip()
-    try:
-        v = int(val)
-        if v > 10000000000:  # if timestamp is in milliseconds
-            v //= 1000
-        return v
-    except ValueError:
-        pass
-    formats = [
-        "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
-        "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y.%m.%d",
-        "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y",
-        "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y",
-        "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ"
-    ]
-    for fmt in formats:
-        try:
-            dt = datetime.strptime(val, fmt)
-            return int(dt.replace(tzinfo=timezone.utc).timestamp())
-        except ValueError:
-            pass
-    raise ValueError("Cannot parse time: %s" % val)
-
-
-def load_csv(directory, tf):
-    path = None
-    for c in get_candidates(tf):
-        p = os.path.join(directory, c)
-        if os.path.exists(p):
-            path = p
-            break
-    if not path:
-        return None
-    bars = []
-    with open(path, encoding='utf-8-sig') as f:
-        reader = csv.DictReader(f)
-        if not reader.fieldnames:
-            return None
-        
-        # Normalize headers (e.g. 'Open' -> 'open')
-        reader.fieldnames = [str(x).strip().lower() for x in reader.fieldnames]
-        
-        t_key = next((k for k in ['t', 'time', 'timestamp', 'date', 'datetime'] if k in reader.fieldnames), None)
-        o_key = next((k for k in ['o', 'open'] if k in reader.fieldnames), None)
-        h_key = next((k for k in ['h', 'high'] if k in reader.fieldnames), None)
-        l_key = next((k for k in ['l', 'low'] if k in reader.fieldnames), None)
-        c_key = next((k for k in ['c', 'close'] if k in reader.fieldnames), None)
-        
-        if not all([t_key, o_key, h_key, l_key, c_key]):
-            raise ValueError("CSV %s missing required columns. Found headers: %s" % (path, reader.fieldnames))
-            
-        for row in reader:
-            try:
-                bars.append({
-                    "t": _parse_time(row[t_key]),
-                    "o": float(row[o_key]),
-                    "h": float(row[h_key]),
-                    "l": float(row[l_key]),
-                    "c": float(row[c_key])
-                })
-            except Exception:
-                continue  # Skip malformed rows
-    bars.sort(key=lambda b: b["t"])
-    return bars
-
-
 def target_bars(tf, days):
     factor = 1.0 if config.MARKET_24_7 else 5.0 / 7.0
     return int(days * BARS_PER_DAY[tf] * factor)
@@ -141,7 +53,7 @@ def download(tfs, targets):
     secret = os.environ.get("CTRADER_CLIENT_SECRET", "").strip()
     token = os.environ.get("CTRADER_ACCESS_TOKEN", "").strip()
     if not (cid and secret and token):
-        raise RuntimeError("cTrader secrets are missing (CTRADER_CLIENT_ID / SECRET / ACCESS_TOKEN)")
+        raise RuntimeError("cTrader secrets are missing in GitHub Actions (CTRADER_CLIENT_ID / SECRET / ACCESS_TOKEN). Please add them to your repository secrets.")
 
     COUNT = 3000
     store = {tf: {} for tf in tfs}
@@ -605,9 +517,6 @@ def main():
                     help="risk per trade as %% of capital (equity curve)")
     ap.add_argument("--commission", type=float, default=0.0,
                     help="round-trip commission in USD per trade")
-    ap.add_argument("--csv-dir", default="",
-                    help="load candles from this folder instead of downloading")
-    ap.add_argument("--data-dir", default="bt_data")
     ap.add_argument("--out", "--output", default="bt_out", dest="out")
     args = ap.parse_args()
 
@@ -628,39 +537,10 @@ def main():
     days = {"1H": args.days_1h, "15M": args.days_15m, "5M": args.days_5m, "1M": args.days_1m}
     targets = {tf: target_bars(tf, days[tf]) for tf in needed}
     log("Timeframes: %s" % ", ".join("%s (%d bars)" % (tf, targets[tf]) for tf in needed))
+    log("")
 
-    # ---- Auto-detect CSV data in bt_data/, data/, or current folder ----
-    if not args.csv_dir:
-        possible_dirs = [args.data_dir, "data", "."]
-        for d in possible_dirs:
-            if not os.path.isdir(d):
-                continue
-            log("Looking inside folder '%s'... found files: %s" % (d, os.listdir(d)))
-            missing = []
-            for tf in needed:
-                found = any(os.path.exists(os.path.join(d, c)) for c in get_candidates(tf))
-                if not found:
-                    missing.append(tf)
-            if not missing:
-                log("--> Using existing CSV data from %s/" % d)
-                args.csv_dir = d
-                break
-            else:
-                log("--> WARNING: %s/ exists but missing: %s" % (d, ", ".join(missing)))
-
-    data = {}
-    if args.csv_dir:
-        for tf in needed:
-            bars = load_csv(args.csv_dir, tf)
-            if not bars:
-                raise SystemExit("Missing %s.csv in %s" % (tf, args.csv_dir))
-            data[tf] = bars[-targets[tf]:]
-            log("%s loaded: %d candles (%s -> %s)" % (tf, len(data[tf]),
-                fmt_ts(data[tf][0]["t"]), fmt_ts(data[tf][-1]["t"])))
-    else:
-        data = download(needed, targets)
-        for tf in needed:
-            save_csv(args.data_dir, tf, data[tf])
+    # Download data directly from cTrader
+    data = download(needed, targets)
 
     os.makedirs(args.out, exist_ok=True)
     summary = []
