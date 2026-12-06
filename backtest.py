@@ -1,682 +1,662 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-AYMAN TRADER BTC - Historical Backtest Engine
+Backtest for AYMAN TRADER.
 
-Assumptions:
-- cTrader CSV timestamps are candle OPEN times and OHLC are BID prices.
-- Signals are evaluated only after all relevant timeframe candles have closed.
-- Entries occur at the next available M1 candle open.
-- BUY enters at Ask (Bid open + spread); SELL enters at Bid.
-- Exits use BID OHLC for BUY and ASK OHLC for SELL.
-- If SL and TP are both touched in one candle, SL is assumed first (conservative).
-- Position sizing is simulated in R-multiples; broker volume/contract conversion
-  is deliberately NOT inferred from lotSize or contract_size.
-- Spread, slippage and commission are configurable. Defaults are ZERO and must
-  be changed to realistic broker values before interpreting results.
+Loads OHLC from CSV (bt_data/) or downloads from cTrader, then walks the
+BASE_TF candles and calls strategy.analyze() on each closed candle.
+
+No lookahead:
+  * base candles are provided as snap[base][:i+1]  (current one is CLOSED)
+  * other timeframes use bisect_right(close_times, T) so only bars closed
+    at/before T are included
+  * strategy.analyze() additionally self-truncates as a second safety net
+
+Usage:
+  python backtest.py --strategies strategy
+  python backtest.py --strategies "strategy:MIN_SIGNAL_SCORE=6|TP1_R=1.0"
+  python backtest.py --csv-dir bt_data --days-5m 365 --days-15m 365 --days-1h 365
 """
-
 import argparse
+import bisect
+import collections
+import csv
+import importlib
+import math
 import os
+import re
 import sys
-from pathlib import Path
+import time
+from datetime import datetime, timezone
 
-import numpy as np
-import pandas as pd
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import config
 
-TIMEFRAMES = {
-    "M1": pd.Timedelta(minutes=1),
-    "M5": pd.Timedelta(minutes=5),
-    "M15": pd.Timedelta(minutes=15),
-    "H1": pd.Timedelta(hours=1),
-}
-
-DEFAULT_FILES = {
-    "M1": "data/BITCOIN_M1.csv",
-    "M5": "data/BITCOIN_M5.csv",
-    "M15": "data/BITCOIN_M15.csv",
-    "H1": "data/BITCOIN_H1.csv",
-}
+PIP = config.PIP
+TF_SEC = config.TF_SECONDS
+BARS_PER_DAY = {"1M": 1440, "5M": 288, "15M": 96, "1H": 24}
+DEFAULT_NEEDS = ["5M", "15M", "1H"]
+DEFAULT_SNAP = {"1M": 0, "5M": 220, "15M": 220, "1H": 220}
 
 
-def load_strategy():
-    """Load the strategy from either common repository filename."""
-    errors = []
-    for module_name in ("strategy", "ayman_trader_btc"):
+def log(msg=""):
+    print(msg, flush=True)
+
+
+def fmt_ts(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+# ======================================================================
+# CSV I/O
+# ======================================================================
+def save_csv(directory, tf, bars):
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "%s.csv" % tf), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["t", "o", "h", "l", "c"])
+        for b in bars:
+            w.writerow([b["t"], "%.5f" % b["o"], "%.5f" % b["h"], "%.5f" % b["l"], "%.5f" % b["c"]])
+
+
+def load_csv(directory, tf):
+    path = os.path.join(directory, "%s.csv" % tf)
+    if not os.path.exists(path):
+        return None
+    bars = []
+    with open(path) as f:
+        for row in csv.DictReader(f):
+            bars.append({"t": int(row["t"]), "o": float(row["o"]), "h": float(row["h"]),
+                         "l": float(row["l"]), "c": float(row["c"])})
+    bars.sort(key=lambda b: b["t"])
+    return bars
+
+
+def target_bars(tf, days):
+    factor = 1.0 if config.MARKET_24_7 else 5.0 / 7.0
+    return int(days * BARS_PER_DAY[tf] * factor)
+
+
+# ======================================================================
+# Download (cTrader Demo) — unchanged from your working version
+# ======================================================================
+def download(tfs, targets):
+    from twisted.internet import reactor
+    from ctrader_open_api import Client, EndPoints, Protobuf, TcpProtocol
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+        ProtoOAAccountAuthReq, ProtoOAApplicationAuthReq, ProtoOAGetAccountListByAccessTokenReq,
+        ProtoOAGetTrendbarsReq, ProtoOASymbolsListReq,
+    )
+
+    cid = os.environ.get("CTRADER_CLIENT_ID", "").strip()
+    secret = os.environ.get("CTRADER_CLIENT_SECRET", "").strip()
+    token = os.environ.get("CTRADER_ACCESS_TOKEN", "").strip()
+    if not (cid and secret and token):
+        raise RuntimeError("cTrader secrets are missing (CTRADER_CLIENT_ID / SECRET / ACCESS_TOKEN)")
+
+    COUNT = 3000
+    store = {tf: {} for tf in tfs}
+    st = {"err": None, "account": None, "symbol": None, "to": 0, "empty": 0, "done": False}
+    client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
+
+    def stop():
+        if st["done"]:
+            return
+        st["done"] = True
         try:
-            module = __import__(module_name, fromlist=["AymanTraderBTC"])
-            return module.AymanTraderBTC
-        except Exception as exc:
-            errors.append(f"{module_name}: {exc}")
-    raise ImportError(
-        "Could not import AymanTraderBTC. Put the strategy file in the "
-        "repository root and name it strategy.py or ayman_trader_btc.py. "
-        + " | ".join(errors)
-    )
+            client.stopService()
+        except Exception:
+            pass
+        if reactor.running:
+            reactor.stop()
 
+    def fail(msg):
+        log("DOWNLOAD ERROR: %s" % msg)
+        st["err"] = msg
+        stop()
 
-def load_candles(path, timeframe, now_utc):
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f"Missing data file: {path}")
+    def send(req, ok, what):
+        def on_resp(resp):
+            try:
+                m = Protobuf.extract(resp)
+            except Exception as e:
+                return fail("%s: cannot read response (%s)" % (what, e))
+            name = type(m).__name__
+            if "Error" in name:
+                return fail("%s: %s %s %s" % (what, name, getattr(m, "errorCode", "?"),
+                                             getattr(m, "description", "")))
+            try:
+                ok(m)
+            except Exception as e:
+                fail("%s: %s: %s" % (what, type(e).__name__, e))
 
-    df = pd.read_csv(path)
-    df.columns = [str(c).strip().lower() for c in df.columns]
+        def on_fail(f):
+            fail("%s: %s" % (what, f.getErrorMessage()))
 
-    if "timestamp" not in df.columns:
-        for alternative in ("time", "date", "datetime"):
-            if alternative in df.columns:
-                df = df.rename(columns={alternative: "timestamp"})
+        try:
+            d = client.send(req)
+            d.addTimeout(40, reactor)
+            d.addCallbacks(on_resp, on_fail)
+        except Exception as e:
+            fail("%s: send failed %s" % (what, e))
+
+    def convert(m):
+        s = config.PRICE_SCALE
+        out = []
+        for tb in m.trendbar:
+            low = tb.low
+            out.append({
+                "t": tb.utcTimestampInMinutes * 60,
+                "o": (low + getattr(tb, "deltaOpen", 0)) / s,
+                "h": (low + getattr(tb, "deltaHigh", 0)) / s,
+                "l": low / s,
+                "c": (low + getattr(tb, "deltaClose", 0)) / s,
+            })
+        return out
+
+    def next_tf(idx):
+        if idx >= len(tfs):
+            return stop()
+        st["to"] = int(time.time() * 1000)
+        st["empty"] = 0
+        fetch(idx)
+
+    def fetch(idx):
+        tf = tfs[idx]
+        span = int(COUNT * TF_SEC[tf] * 1.7 * 1000)
+        to_ms = st["to"]
+        from_ms = max(1, to_ms - span)
+        req = ProtoOAGetTrendbarsReq()
+        req.ctidTraderAccountId = st["account"]
+        req.symbolId = st["symbol"]
+        req.period = config.TF_PERIOD[tf]
+        req.fromTimestamp = from_ms
+        req.toTimestamp = to_ms
+        try:
+            req.count = COUNT
+        except Exception:
+            pass
+
+        def ok(m):
+            bars = convert(m)
+            new = 0
+            for b in bars:
+                if b["t"] not in store[tf]:
+                    store[tf][b["t"]] = b
+                    new += 1
+            have = len(store[tf])
+            log("%s: +%d new bars (total %d / target %d)" % (tf, new, have, targets[tf]))
+            if bars:
+                earliest = min(b["t"] for b in bars)
+                st["to"] = earliest * 1000 - 1
+                st["empty"] = 0
+            else:
+                st["empty"] += 1
+                st["to"] = from_ms - 1
+            if have >= targets[tf] or st["empty"] >= 3 or (bars and new == 0):
+                return next_tf(idx + 1)
+            reactor.callLater(0.4, fetch, idx)
+
+        send(req, ok, "%s history" % tf)
+
+    def on_symbols(m):
+        found = None
+        for s in m.symbol:
+            if s.symbolName.upper().replace("/", "") == config.SYMBOL_NAME:
+                found = s.symbolId
                 break
+        st["symbol"] = found if found is not None else config.SYMBOL_ID_FALLBACK
+        log("SYMBOL ID: %s" % st["symbol"])
+        next_tf(0)
 
-    required = ["timestamp", "open", "high", "low", "close"]
-    missing = [c for c in required if c not in df.columns]
-    if missing:
-        raise ValueError(f"{path}: missing columns {missing}")
+    def on_acc_auth(m):
+        log("ACCOUNT AUTHORIZED")
+        req = ProtoOASymbolsListReq()
+        req.ctidTraderAccountId = st["account"]
+        send(req, on_symbols, "symbols")
 
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
-    for col in ("open", "high", "low", "close"):
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+    def on_accounts(m):
+        demo = [a for a in m.ctidTraderAccount if not a.isLive]
+        if not demo:
+            return fail("no DEMO account for this token")
+        st["account"] = demo[0].ctidTraderAccountId
+        req = ProtoOAAccountAuthReq()
+        req.ctidTraderAccountId = st["account"]
+        req.accessToken = token
+        send(req, on_acc_auth, "account auth")
 
-    df = df.dropna(subset=required).copy()
-    df = df.sort_values("timestamp")
-    df = df.drop_duplicates(subset=["timestamp"], keep="last")
-    duration = TIMEFRAMES[timeframe]
+    def on_app_auth(m):
+        log("APPLICATION AUTHORIZED")
+        req = ProtoOAGetAccountListByAccessTokenReq()
+        req.accessToken = token
+        send(req, on_accounts, "account list")
 
-    # Treat timestamps as candle OPEN times; exclude any candle not yet closed.
-    df = df.loc[df["timestamp"] + duration <= now_utc].copy()
+    def on_connected(c):
+        log("CONNECTED")
+        req = ProtoOAApplicationAuthReq()
+        req.clientId = cid
+        req.clientSecret = secret
+        send(req, on_app_auth, "application auth")
 
-    invalid = (
-        (df["open"] <= 0)
-        | (df["high"] <= 0)
-        | (df["low"] <= 0)
-        | (df["close"] <= 0)
-        | (df["high"] < df["low"])
-        | (df["high"] < df["open"])
-        | (df["high"] < df["close"])
-        | (df["low"] > df["open"])
-        | (df["low"] > df["close"])
-    )
-    if invalid.any():
-        raise ValueError(f"{path}: {int(invalid.sum())} invalid OHLC rows")
+    client.setConnectedCallback(on_connected)
+    client.setDisconnectedCallback(lambda c, r: None)
+    client.setMessageReceivedCallback(lambda c, m: None)
 
-    if len(df) < 220:
-        raise ValueError(
-            f"{path}: only {len(df)} closed candles remain; at least 220 are required"
-        )
+    log("CONNECTING TO CTRADER DEMO...")
+    reactor.callLater(60 + 40 * len(tfs) * 12, lambda: fail("overall download timeout"))
+    client.startService()
+    reactor.run()
 
-    df = df.reset_index(drop=True)
-    df["close_time"] = df["timestamp"] + duration
-    return df
+    if st["err"]:
+        raise RuntimeError(st["err"])
 
-
-def add_indicators(strategy, frames):
-    result = {}
-    for tf, df in frames.items():
-        # Indicator calculation is causal: EMA/RSI/ATR use only current and prior bars.
-        result[tf] = strategy.calculate_indicators(df.copy())
-    return result
-
-
-def last_closed_index(df, decision_time):
-    """Index of latest candle whose close time is <= decision_time."""
-    decision_ns = pd.Timestamp(decision_time).value
-    return int(np.searchsorted(
-        df["close_time"].astype("int64").to_numpy(),
-        decision_ns,
-        side="right",
-    ) - 1)
-
+    now = time.time()
+    out = {}
+    for tf in tfs:
+        bars = sorted(store[tf].values(), key=lambda b: b["t"])
+        bars = [b for b in bars if b["t"] + TF_SEC[tf] <= now]
+        out[tf] = bars[-targets[tf]:]
+        if out[tf]:
+            log("%s READY: %d candles (%s -> %s)"
+                % (tf, len(out[tf]), fmt_ts(out[tf][0]["t"]), fmt_ts(out[tf][-1]["t"])))
+        else:
+            log("%s: NO CANDLES" % tf)
+    return out
 
 
+# ======================================================================
+# Strategy loading
+# ======================================================================
+def load_strategy(spec):
+    name, _, params = spec.partition(":")
+    name = name.strip()
+    mod = importlib.import_module(name)
+    mod = importlib.reload(mod)
+    applied = []
+    for item in [p for p in params.split("|") if p.strip()]:
+        k, _, v = item.partition("=")
+        k = k.strip().upper()
+        if not hasattr(mod, k):
+            raise SystemExit("Strategy %s has no parameter %s" % (name, k))
+        cur = getattr(mod, k)
+        setattr(mod, k, type(cur)(float(v)) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else v)
+        applied.append("%s=%s" % (k, getattr(mod, k)))
+    return name, mod, applied
+  # ======================================================================
+# Simulation
+# ======================================================================
+def simulate(mod, data, spread_pips, slip_pips):
+    base = getattr(mod, "BASE_TF", "5M")
+    needs = list(getattr(mod, "NEEDS", DEFAULT_NEEDS))
+    snap_bars = dict(DEFAULT_SNAP)
+    snap_bars.update(getattr(mod, "SNAP_BARS", {}))
+    warmup = getattr(mod, "WARMUP", 2600)
+    max_hold = getattr(mod, "MAX_HOLD_BARS", 288)
+    eval_step = max(1, int(getattr(mod, "EVAL_STEP", 1)))
 
-def score_breakdown(trend, structure, sweep, fvg, order_block, df_1m):
-    """Compatibility diagnostic; points are calculated by the strategy engine."""
-    return {"buy": {}, "sell": {}, "buy_score": 0, "sell_score": 0}
+    bars = data[base]
+    if len(bars) <= warmup + 10:
+        raise SystemExit("Not enough %s candles (%d, need > %d)" % (base, len(bars), warmup + 10))
 
-def build_signal(strategy, frames, indices, balance, trades_today, daily_loss_pct, spread_price):
-    """Build a signal using only candles closed by the decision timestamp."""
-    i1h, i15, i5, i1 = (indices[k] for k in ("H1", "M15", "M5", "M1"))
-    if min(i1h, i15, i5, i1) < 209:
-        return None, "WARMUP", {"score": None, "direction": "WAIT"}
+    close_times = {tf: [b["t"] + TF_SEC[tf] for b in data[tf]] for tf in needs if data.get(tf)}
+    half = spread_pips * PIP / 2.0
+    slip = slip_pips * PIP
 
-    h1 = frames["H1"].iloc[max(0, i1h-220):i1h+1]
-    m15 = frames["M15"].iloc[max(0, i15-120):i15+1]
-    m5 = frames["M5"].iloc[max(0, i5-80):i5+1]
-    m1 = frames["M1"].iloc[max(0, i1-20):i1+1]
-    # Higher-timeframe engines only need recalculation when their own candle closes.
-    cache_key = (i1h, i15, i5)
-    if getattr(strategy, "_backtest_cache_key", None) != cache_key:
-        strategy._backtest_cache = (
-            strategy.detect_trend(h1), strategy.detect_market_structure(m15),
-            strategy.detect_liquidity_sweep(m15), strategy.detect_fvg(m5),
-            strategy.detect_order_block(m5),
-        )
-        strategy._backtest_cache_key = cache_key
-    trend, structure, sweep, fvg, order_block = strategy._backtest_cache
-    result = strategy.detect_entry(trend, structure, sweep, fvg, order_block, m1)
-    direction = result["direction"]
-    details = {
-        "score": int(result.get("score", 0)), "direction": direction,
-        "buy_score": int(result.get("buy_score", 0)),
-        "sell_score": int(result.get("sell_score", 0)),
-        "components_buy": result.get("components_buy", {}),
-        "components_sell": result.get("components_sell", {}),
-        "trend_1h": trend["direction"], "structure_15m": structure["structure"],
-        "bos_15m": structure.get("bos"), "choch_15m": structure.get("choch"),
-        "sweep_15m": sweep.get("signal"), "fvg_5m": fvg.get("direction") if fvg else None,
-        "order_block_5m": order_block.get("direction") if order_block else None,
-        "rsi_1m": float(m1["RSI"].iloc[-1]),
-    }
-    if direction == "WAIT": return None, "WAIT_SCORE", details
-    signal_close = float(frames["M1"]["close"].iloc[i1])
-    atr = float(frames["M1"]["ATR"].iloc[i1])
-    if not np.isfinite(atr) or atr <= 0: return None, "REJECT_ATR", details
-    if not np.isfinite(spread_price) or spread_price < 0 or spread_price > atr * strategy.config.max_spread_atr:
-        return None, "REJECT_SPREAD", details
-    if trades_today >= strategy.config.max_daily_trades or daily_loss_pct >= 2.0:
-        return None, "REJECT_DAILY_LIMIT", details
-
-    # BUY risk is measured from ASK; SELL risk from BID. Spread is applied once.
-    executable_quote = signal_close + spread_price if direction == "BUY" else signal_close
-    risk = strategy.calculate_risk(direction, executable_quote, atr, structure, balance, spread=spread_price)
-    if risk is None: return None, "REJECT_RISK", details
-    if direction == "BUY":
-        stop_distance = executable_quote - float(risk["stop_loss"])
-        target_distance = float(risk["take_profit"]) - executable_quote
-    else:
-        stop_distance = float(risk["stop_loss"]) - executable_quote
-        target_distance = executable_quote - float(risk["take_profit"])
-    if stop_distance <= 0 or target_distance <= 0: return None, "REJECT_STOP_TARGET", details
-    signal = {
-        "direction": direction, "score": details["score"],
-        "reasons": " | ".join(result.get("reasons", [])),
-        "signal_time": frames["M1"]["close_time"].iloc[i1],
-        "signal_close": signal_close, "stop_distance": stop_distance,
-        "target_distance": target_distance, "risk_money": float(risk["risk_money"]),
-        "risk_reward": float(risk["risk_reward"]),
-    }
-    return signal, "SIGNAL_READY", details
-
-def close_trade(position, exit_price, exit_time, reason, commission_per_side):
-    direction_sign = 1.0 if position["direction"] == "BUY" else -1.0
-    price_move = (exit_price - position["entry_fill"]) * direction_sign
-    gross_r = price_move / position["stop_distance"]
-    gross_pnl = gross_r * position["risk_money"]
-    commission = 2.0 * commission_per_side
-    net_pnl = gross_pnl - commission
-
-    return {
-        "direction": position["direction"],
-        "signal_time": position["signal_time"],
-        "entry_time": position["entry_time"],
-        "exit_time": exit_time,
-        "duration_minutes": (pd.Timestamp(exit_time) - pd.Timestamp(position["entry_time"])).total_seconds() / 60.0,
-        "entry_fill": position["entry_fill"],
-        "exit_fill": exit_price,
-        "stop_loss": position["stop_loss"],
-        "take_profit": position["take_profit"],
-        "stop_distance": position["stop_distance"],
-        "risk_money": position["risk_money"],
-        "score": position["score"],
-        "reasons": position["reasons"],
-        "exit_reason": reason,
-        "gross_R": gross_r,
-        "gross_pnl": gross_pnl,
-        "commission": commission,
-        "net_pnl": net_pnl,
-    }
-
-
-def run_backtest(args):
-    now_utc = pd.Timestamp.now(tz="UTC")
-    paths = {
-        "M1": args.m1,
-        "M5": args.m5,
-        "M15": args.m15,
-        "H1": args.h1,
-    }
-
-    raw = {
-        tf: load_candles(path, tf, now_utc)
-        for tf, path in paths.items()
-    }
-
-    print("\n========== AYMAN TRADER BTC BACKTEST ==========")
-    for tf in ("M1", "M5", "M15", "H1"):
-        print(
-            f"{tf}: {len(raw[tf]):,} closed candles | "
-            f"{raw[tf]['timestamp'].iloc[0]} -> {raw[tf]['timestamp'].iloc[-1]}"
-        )
-    print(f"Initial capital: ${args.capital:,.2f}")
-    print(f"Risk per trade: {args.risk_percent:.3f}%")
-    print(f"Spread (price units): {args.spread}")
-    print(f"Slippage (price units per side): {args.slippage}")
-    print(f"Commission (cash per side per trade): ${args.commission:.4f}")
-    if args.spread == 0 and args.slippage == 0 and args.commission == 0:
-        print("[WARNING] All trading costs are ZERO. Results are not realistic.")
-
-    StrategyClass = load_strategy()
-    strategy = StrategyClass(
-        risk_percent=args.risk_percent,
-        max_daily_trades=args.max_daily_trades,
-        min_score=args.min_score,
-        contract_size=1,  # Used only by legacy strategy volume output; volume is ignored.
-    )
-    frames = add_indicators(strategy, raw)
-
-    m1 = frames["M1"]
-    close_times = m1["close_time"]
-    close_time_ns = {tf: df["close_time"].astype("int64").to_numpy() for tf, df in frames.items()}
     trades = []
-    equity = float(args.capital)
-    peak_equity = equity
-    max_drawdown = 0.0
-    position = None
-    pending = None
-    trades_today = 0
-    current_day = None
-    day_start_equity = equity
-    signal_errors = 0
-    skipped_gap_entries = 0
+    pos = None
+    errors = 0
+    reasons_counter = collections.Counter()
 
-    # Diagnostic counters must exist before the first M1 iteration.
-    # These counters observe the existing strategy decisions; they do not
-    # alter entry rules, score thresholds, or risk calculations.
-    diagnostics = {
-        "warmup": 0,
-        "wait_score": 0,
+    diag = {
+        "evaluations": 0,
+        "waits": 0,
+        "buys": 0,
+        "sells": 0,
         "buy_candidates": 0,
         "sell_candidates": 0,
-        "reject_spread": 0,
-        "reject_atr": 0,
-        "reject_risk": 0,
-        "reject_stop_target": 0,
-        "reject_daily_limit": 0,
         "signal_ready": 0,
-        "gap_rejected": 0,
         "entered": 0,
-    }
-    score_histogram = {}
-    direction_score_histogram = {}
-    buy_score_histogram = {}
-    sell_score_histogram = {}
-    component_counts = {}
-    component_points = {}
-    state_counts = {
-        "trend_1h": {}, "structure_15m": {}, "bos_15m": {},
-        "choch_15m": {}, "sweep_15m": {}, "fvg_5m": {},
-        "order_block_5m": {},
+        "skipped_risk": 0,
+        "bull_scores": [],
+        "bear_scores": [],
+        "score_hist": collections.Counter(),
     }
 
-    start_i = 210
-    for i in range(start_i, len(m1) - 1):
-        candle = m1.iloc[i]
-        next_candle = m1.iloc[i + 1]
-        candle_time = candle["timestamp"]
-        candle_close_time = candle["close_time"]
-        day = candle_close_time.date()
+    for i in range(warmup, len(bars)):
+        c = bars[i]
 
-        if current_day != day:
-            current_day = day
-            trades_today = 0
-            day_start_equity = equity
+        # ---- manage open position on this candle ----
+        if pos is not None:
+            d = pos["dir"]
+            hi = c["h"] - half if d == 1 else c["h"] + half
+            lo = c["l"] - half if d == 1 else c["l"] + half
+            worst = lo if d == 1 else hi
+            best = hi if d == 1 else lo
+            pos["bars"] += 1
+            closed = False
 
-        # Manage an already-open position using the current completed M1 candle.
-        if position is not None:
-            o = float(candle["open"])
-            h = float(candle["high"])
-            l = float(candle["low"])
-            spread = args.spread
-            exit_fill = None
-            exit_reason = None
-
-            if position["direction"] == "BUY":
-                # Long exits are sell-side BID prices.
-                if o <= position["stop_loss"]:
-                    exit_fill = o - args.slippage
-                    exit_reason = "SL_GAP"
-                elif o >= position["take_profit"]:
-                    exit_fill = position["take_profit"] - args.slippage
-                    exit_reason = "TP_GAP"
-                else:
-                    hit_sl = l <= position["stop_loss"]
-                    hit_tp = h >= position["take_profit"]
-                    if hit_sl:
-                        exit_fill = position["stop_loss"] - args.slippage
-                        exit_reason = "SL" if not hit_tp else "SL_AND_TP_SAME_BAR_SL_FIRST"
-                    elif hit_tp:
-                        exit_fill = position["take_profit"] - args.slippage
-                        exit_reason = "TP"
+            if d * (worst - pos["sl"]) <= 0:
+                loss = -(pos["risk"] + slip) / pos["risk"]
+                pos["R"] += pos["remain"] * loss
+                pos["reason"] = "SL"
+                closed = True
             else:
-                # Short exits are buy-side ASK prices = BID + spread.
-                ask_open = o + spread
-                ask_high = h + spread
-                ask_low = l + spread
-                if ask_open >= position["stop_loss"]:
-                    exit_fill = ask_open + args.slippage
-                    exit_reason = "SL_GAP"
-                elif ask_open <= position["take_profit"]:
-                    exit_fill = position["take_profit"] + args.slippage
-                    exit_reason = "TP_GAP"
-                else:
-                    hit_sl = ask_high >= position["stop_loss"]
-                    hit_tp = ask_low <= position["take_profit"]
-                    if hit_sl:
-                        exit_fill = position["stop_loss"] + args.slippage
-                        exit_reason = "SL" if not hit_tp else "SL_AND_TP_SAME_BAR_SL_FIRST"
-                    elif hit_tp:
-                        exit_fill = position["take_profit"] + args.slippage
-                        exit_reason = "TP"
+                if not pos["tp1_hit"] and d * (best - pos["tp1"]) >= 0:
+                    pos["R"] += 0.5 * pos["r1"]
+                    pos["remain"] = 0.5
+                    pos["tp1_hit"] = True
+                if pos["tp1_hit"] and d * (best - pos["tp2"]) >= 0:
+                    pos["R"] += pos["remain"] * pos["r2"]
+                    pos["remain"] = 0.0
+                    pos["reason"] = "TP2"
+                    closed = True
+                elif pos["bars"] >= max_hold:
+                    exit_px = (c["c"] - half) if d == 1 else (c["c"] + half)
+                    pos["R"] += pos["remain"] * d * (exit_px - pos["entry"]) / pos["risk"]
+                    pos["reason"] = "TIME"
+                    closed = True
 
-            if exit_fill is not None:
-                trade = close_trade(
-                    position, float(exit_fill), candle_close_time,
-                    exit_reason, args.commission
-                )
-                trades.append(trade)
-                equity += trade["net_pnl"]
-                position = None
-                peak_equity = max(peak_equity, equity)
-                dd = (peak_equity - equity) / peak_equity if peak_equity > 0 else 0
-                max_drawdown = max(max_drawdown, dd)
-
-        # No new entry if a position remains open.
-        if position is not None:
+            if closed:
+                trades.append({
+                    "open_t": pos["open_t"], "close_t": c["t"] + TF_SEC[base],
+                    "dir": "BUY" if d == 1 else "SELL",
+                    "entry": pos["entry"], "sl": pos["sl"],
+                    "risk_pips": pos["risk"] / PIP,
+                    "R": pos["R"], "reason": pos["reason"], "bars": pos["bars"],
+                })
+                pos = None
             continue
 
-        # Only candles closed by this M1 close are visible to the signal engine.
-        decision_time = candle_close_time
-        decision_ns = pd.Timestamp(decision_time).value
-        indices = {tf: int(np.searchsorted(arr, decision_ns, side="right") - 1)
-                   for tf, arr in close_time_ns.items()}
-        if min(indices.values()) < 209:
-            diagnostics["warmup"] += 1
+        # ---- look for a new signal at the close of this candle ----
+        if (i - warmup) % eval_step != 0:
             continue
+        T = c["t"] + TF_SEC[base]
+        snap = {tf: [] for tf in ("1M", "5M", "15M", "1H")}
+        for tf in needs:
+            if tf == base:
+                k = i + 1
+            else:
+                if tf not in close_times:
+                    continue
+                k = bisect.bisect_right(close_times[tf], T)
+            n = snap_bars.get(tf, 220)
+            snap[tf] = data[tf][max(0, k - n):k]
 
-        daily_loss_pct = 0.0
-        if day_start_equity > 0:
-            daily_loss_pct = max(
-                0.0, (day_start_equity - equity) / day_start_equity * 100.0
-            )
-
+        mid = c["c"]
+        bid, ask = mid - half, mid + half
         try:
-            signal, diagnostic_status, diagnostic_details = build_signal(
-                strategy, frames, indices, equity, trades_today, daily_loss_pct,
-                args.spread
-            )
-        except Exception as exc:
-            signal_errors += 1
-            if signal_errors <= 5:
-                print(f"[SIGNAL ERROR] {candle_close_time}: {exc}")
+            res = mod.analyze(snap, bid, ask)
+        except Exception as e:
+            errors += 1
+            if errors <= 3:
+                log("  strategy error at %s: %s: %s" % (fmt_ts(T), type(e).__name__, e))
             continue
 
-        diagnostics_key = {
-            "WARMUP": "warmup", "WAIT_SCORE": "wait_score",
-            "REJECT_SPREAD": "reject_spread", "REJECT_ATR": "reject_atr",
-            "REJECT_RISK": "reject_risk", "REJECT_STOP_TARGET": "reject_stop_target",
-            "REJECT_DAILY_LIMIT": "reject_daily_limit",
-            "SIGNAL_READY": "signal_ready",
-        }.get(diagnostic_status)
-        if diagnostics_key:
-            diagnostics[diagnostics_key] += 1
+        diag["evaluations"] += 1
+        bull_s = res.get("raw_bull_score")
+        bear_s = res.get("raw_bear_score")
+        if isinstance(bull_s, (int, float)):
+            diag["bull_scores"].append(bull_s)
+        if isinstance(bear_s, (int, float)):
+            diag["bear_scores"].append(bear_s)
 
-        score_value = diagnostic_details.get("score")
-        direction_value = diagnostic_details.get("direction", "WAIT")
-        if score_value is not None:
-            score_key = str(int(score_value))
-            score_histogram[score_key] = score_histogram.get(score_key, 0) + 1
-            if direction_value in ("BUY", "SELL"):
-                ds_key = f"{direction_value}_{score_key}"
-                direction_score_histogram[ds_key] = direction_score_histogram.get(ds_key, 0) + 1
-                diagnostics["buy_candidates" if direction_value == "BUY" else "sell_candidates"] += 1
+        sig = res.get("signal", "WAIT")
+        if sig == "WAIT":
+            diag["waits"] += 1
+            if isinstance(bull_s, (int, float)) and isinstance(bear_s, (int, float)):
+                if bull_s > bear_s:
+                    diag["buy_candidates"] += 1
+                elif bear_s > bull_s:
+                    diag["sell_candidates"] += 1
+            rs_ = res.get("reasons") or ["(no reason)"]
+            reasons_counter[re.sub(r"[0-9]+(\.[0-9]+)?", "#", str(rs_[0]))[:110]] += 1
+        elif sig in ("BUY", "SELL"):
+            diag[sig.lower() + "s"] += 1
+            diag["signal_ready"] += 1
+            diag["score_hist"][res.get("score", 0)] += 1
 
-            buy_score = int(diagnostic_details.get("buy_score", 0))
-            sell_score = int(diagnostic_details.get("sell_score", 0))
-            buy_score_histogram[str(buy_score)] = buy_score_histogram.get(str(buy_score), 0) + 1
-            sell_score_histogram[str(sell_score)] = sell_score_histogram.get(str(sell_score), 0) + 1
+            d = 1 if sig == "BUY" else -1
+            entry = res["entry"] + d * slip
+            sl, tp1, tp2 = res["sl"], res["tp1"], res["tp2"]
+            risk = d * (entry - sl)
+            if risk <= 0:
+                diag["skipped_risk"] += 1
+                continue
+            pos = {
+                "dir": d, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "risk": risk,
+                "r1": d * (tp1 - entry) / risk, "r2": d * (tp2 - entry) / risk,
+                "R": 0.0, "remain": 1.0, "tp1_hit": False, "bars": 0,
+                "open_t": T, "reason": "",
+            }
+            diag["entered"] += 1
 
-            for side_key in ("components_buy", "components_sell"):
-                side = "BUY" if side_key.endswith("buy") else "SELL"
-                for component, points in diagnostic_details.get(side_key, {}).items():
-                    key = f"{side}_{component}"
-                    component_counts[key] = component_counts.get(key, 0) + 1
-                    component_points[key] = component_points.get(key, 0) + int(points)
+    if errors:
+        log("  (%d strategy errors in total)" % errors)
 
-            for state_key in state_counts:
-                state = diagnostic_details.get(state_key)
-                state_name = "NONE" if state is None else str(state)
-                state_counts[state_key][state_name] = state_counts[state_key].get(state_name, 0) + 1
+    return trades, base, reasons_counter, diag
 
-        if signal is None:
-            continue
 
-        next_open_time = next_candle["timestamp"]
-        gap_minutes = (
-            next_open_time - candle_time
-        ).total_seconds() / 60.0
-        if gap_minutes > args.max_entry_gap_minutes:
-            skipped_gap_entries += 1
-            diagnostics["gap_rejected"] += 1
-            continue
+# ======================================================================
+# Stats
+# ======================================================================
+def stats(trades, base):
+    n = len(trades)
+    if n == 0:
+        return {"n": 0}
+    rs = [t["R"] for t in trades]
+    wins = [r for r in rs if r > 0]
+    losses = [r for r in rs if r < 0]
+    gross_w, gross_l = sum(wins), -sum(losses)
+    pf = (gross_w / gross_l) if gross_l > 0 else float("inf")
 
-        next_open = float(next_candle["open"])
-        direction = signal["direction"]
-        spread = args.spread
-
-        if direction == "BUY":
-            # Entry is ASK; stop/target comparisons use BID candles.
-            entry_fill = next_open + spread + args.slippage
-            stop_loss = entry_fill - signal["stop_distance"]
-            take_profit = entry_fill + signal["target_distance"] - spread
+    cum, peak, max_dd = 0.0, 0.0, 0.0
+    streak, max_streak = 0, 0
+    for r in rs:
+        cum += r
+        peak = max(peak, cum)
+        max_dd = max(max_dd, peak - cum)
+        if r < 0:
+            streak += 1
+            max_streak = max(max_streak, streak)
         else:
-            # Entry is BID; stop/target comparisons use ASK = BID + spread.
-            entry_fill = next_open - args.slippage
-            stop_loss = entry_fill + signal["stop_distance"] + spread
-            take_profit = entry_fill - signal["target_distance"] + spread
+            streak = 0
 
-        position = {
-            "direction": direction,
-            "signal_time": signal["signal_time"],
-            "entry_time": next_open_time,
-            "entry_fill": entry_fill,
-            "stop_loss": stop_loss,
-            "take_profit": take_profit,
-            "stop_distance": signal["stop_distance"],
-            "risk_money": signal["risk_money"],
-            "score": signal["score"],
-            "reasons": signal["reasons"],
-        }
-        trades_today += 1
-        diagnostics["entered"] += 1
+    eq, eq_peak, eq_dd = 100.0, 100.0, 0.0
+    for r in rs:
+        eq *= 1 + 0.01 * r
+        eq_peak = max(eq_peak, eq)
+        eq_dd = max(eq_dd, (eq_peak - eq) / eq_peak * 100)
 
-    # Close any remaining position at the final available M1 close.
-    if position is not None:
-        last = m1.iloc[-1]
-        if position["direction"] == "BUY":
-            exit_fill = float(last["close"]) - args.slippage
-        else:
-            exit_fill = float(last["close"]) + args.spread + args.slippage
-        trade = close_trade(
-            position, exit_fill, last["close_time"], "END_OF_DATA", args.commission
-        )
-        trades.append(trade)
-        equity += trade["net_pnl"]
-
-    results_dir = Path(args.output)
-    results_dir.mkdir(parents=True, exist_ok=True)
-    trades_df = pd.DataFrame(trades)
-    trades_path = results_dir / "trades.csv"
-    trades_df.to_csv(trades_path, index=False)
-
-    if len(trades_df):
-        wins = trades_df.loc[trades_df["net_pnl"] > 0, "net_pnl"]
-        losses = trades_df.loc[trades_df["net_pnl"] < 0, "net_pnl"]
-        gross_profit = float(wins.sum())
-        gross_loss = float(abs(losses.sum()))
-        net_profit = float(trades_df["net_pnl"].sum())
-        win_rate = len(wins) / len(trades_df) * 100.0
-        profit_factor = gross_profit / gross_loss if gross_loss > 0 else np.inf
-        expectancy = float(trades_df["net_pnl"].mean())
-        avg_win = float(wins.mean()) if len(wins) else 0.0
-        avg_loss = float(losses.mean()) if len(losses) else 0.0
-        total_commission = float(trades_df["commission"].sum())
-        avg_r = float(trades_df["gross_R"].mean())
-    else:
-        gross_profit = gross_loss = net_profit = 0.0
-        win_rate = expectancy = avg_win = avg_loss = total_commission = avg_r = 0.0
-        profit_factor = 0.0
-
-    diagnostics_rows = [
-        {"metric": key, "count": value} for key, value in diagnostics.items()
-    ]
-    diagnostics_rows += [
-        {"metric": f"WAIT_SCORE_{score}", "count": count}
-        for score, count in sorted(score_histogram.items(), key=lambda x: int(x[0]))
-    ]
-    diagnostics_rows += [
-        {"metric": f"DIRECTION_SCORE_{key}", "count": count}
-        for key, count in sorted(direction_score_histogram.items())
-    ]
-    diagnostics_rows += [
-        {"metric": f"BUY_RAW_SCORE_{key}", "count": count}
-        for key, count in sorted(buy_score_histogram.items(), key=lambda x: int(x[0]))
-    ]
-    diagnostics_rows += [
-        {"metric": f"SELL_RAW_SCORE_{key}", "count": count}
-        for key, count in sorted(sell_score_histogram.items(), key=lambda x: int(x[0]))
-    ]
-    diagnostics_path = results_dir / "diagnostics.csv"
-    pd.DataFrame(diagnostics_rows).to_csv(diagnostics_path, index=False)
-
-    component_rows = []
-    for key in sorted(set(component_counts) | set(component_points)):
-        component_rows.append({
-            "component": key,
-            "occurrences": component_counts.get(key, 0),
-            "total_points": component_points.get(key, 0),
-        })
-    for state_key, states in state_counts.items():
-        for state_name, count in sorted(states.items()):
-            component_rows.append({
-                "component": f"STATE_{state_key}_{state_name}",
-                "occurrences": count,
-                "total_points": "",
-            })
-    component_path = results_dir / "component_diagnostics.csv"
-    pd.DataFrame(component_rows, columns=["component", "occurrences", "total_points"]).to_csv(
-        component_path, index=False
-    )
-
-    summary = {
-        "symbol": "BITCOIN",
-        "initial_capital": args.capital,
-        "final_equity": equity,
-        "net_profit": net_profit,
-        "return_percent": (equity / args.capital - 1) * 100 if args.capital else 0,
-        "total_trades": len(trades_df),
-        "winning_trades": int((trades_df["net_pnl"] > 0).sum()) if len(trades_df) else 0,
-        "losing_trades": int((trades_df["net_pnl"] < 0).sum()) if len(trades_df) else 0,
-        "win_rate_percent": win_rate,
-        "profit_factor": profit_factor,
-        "expectancy_cash_per_trade": expectancy,
-        "average_win": avg_win,
-        "average_loss": avg_loss,
-        "average_gross_R": avg_r,
-        "average_trade_duration_minutes": float(trades_df["duration_minutes"].mean()) if len(trades_df) else 0.0,
-        "median_trade_duration_minutes": float(trades_df["duration_minutes"].median()) if len(trades_df) else 0.0,
-        "gross_profit": gross_profit,
-        "gross_loss": gross_loss,
-        "commission_total": total_commission,
-        "max_drawdown_percent": max_drawdown * 100,
-        "signal_errors": signal_errors,
-        "entries_skipped_due_to_gaps": skipped_gap_entries,
-        **{f"diagnostic_{k}": v for k, v in diagnostics.items()},
-        "spread_price_units": args.spread,
-        "slippage_price_units_per_side": args.slippage,
-        "commission_cash_per_side": args.commission,
-        "costs_warning": (
-            "ZERO COST MODEL - NOT REALISTIC"
-            if args.spread == 0 and args.slippage == 0 and args.commission == 0
-            else "CONFIGURED COST MODEL - verify broker values"
-        ),
+    span_days = max(1.0, (trades[-1]["close_t"] - trades[0]["open_t"]) / 86400.0)
+    return {
+        "n": n, "win_rate": len(wins) / n * 100, "avg_r": sum(rs) / n, "total_r": sum(rs), "pf": pf,
+        "max_dd_r": max_dd, "max_streak": max_streak, "ret_1pct": eq - 100.0, "dd_1pct": eq_dd,
+        "per_month": n / (span_days / 30.4),
+        "avg_hours": sum(t["bars"] for t in trades) / n * TF_SEC[base] / 3600.0,
+        "avg_sl_pips": sum(t["risk_pips"] for t in trades) / n,
     }
-    summary_df = pd.DataFrame([summary])
-    summary_path = results_dir / "summary.csv"
-    summary_df.to_csv(summary_path, index=False)
 
-    print("\n================ BACKTEST RESULTS ================")
-    print(f"Trades: {len(trades_df)}")
-    print(f"Win rate: {win_rate:.2f}%")
-    print(f"Profit factor: {profit_factor:.3f}")
-    print(f"Net PnL: ${net_profit:.2f}")
-    print(f"Final equity: ${equity:.2f}")
-    print(f"Return: {summary['return_percent']:.2f}%")
-    print(f"Max drawdown: {max_drawdown * 100:.2f}%")
-    print(f"Expectancy: ${expectancy:.2f} per trade")
-    print(f"Average win: ${avg_win:.2f}")
-    print(f"Average loss: ${avg_loss:.2f}")
-    print(f"Commission total: ${total_commission:.2f}")
-    print(f"Signal errors: {signal_errors}")
-    print(f"Skipped entries due to time gaps: {skipped_gap_entries}")
-    print("\\n================ SIGNAL DIAGNOSTICS ================")
-    for key, value in diagnostics.items():
-        print(f"{key}: {value}")
-    print("Score histogram (all evaluated signals):")
-    if score_histogram:
-        for score, count in sorted(score_histogram.items(), key=lambda x: int(x[0])):
-            print(f"  score {score}: {count}")
+
+def stats_lines(s):
+    if s["n"] == 0:
+        return ["  no trades"]
+    pf = "inf" if s["pf"] == float("inf") else "%.2f" % s["pf"]
+    return [
+        "  trades: %d (%.1f per month) | win rate: %.1f%%" % (s["n"], s["per_month"], s["win_rate"]),
+        "  profit factor: %s | avg R per trade: %+.2f | total: %+.1f R" % (pf, s["avg_r"], s["total_r"]),
+        "  max drawdown: %.1f R | longest losing streak: %d" % (s["max_dd_r"], s["max_streak"]),
+        "  with 1%% risk/trade: %+.1f%% return, max drawdown %.1f%%" % (s["ret_1pct"], s["dd_1pct"]),
+        "  avg SL: %.2f %s | avg time in trade: %.1f h" % (s["avg_sl_pips"], config.UNIT, s["avg_hours"]),
+    ]
+
+
+def verdict(full, a, b):
+    if full["n"] < 30:
+        return "NOT ENOUGH TRADES (%d) - result is not statistically meaningful" % full["n"]
+    if full["pf"] < 1.0 or full["avg_r"] <= 0:
+        return "LOSING - do not use"
+    if a["n"] < 10 or b["n"] < 10:
+        return "TOO FEW TRADES in one half to judge stability"
+    if a["pf"] > 1.15 and b["pf"] > 1.15:
+        return "PROMISING - profitable in both halves (still test on Demo before trusting)"
+    if full["pf"] > 1.0:
+        return "UNSTABLE - profitable overall but not in both halves"
+    return "LOSING - do not use"
+
+
+def write_trades(path, trades):
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["open_time_utc", "close_time_utc", "dir", "entry", "sl", "risk_pips", "R", "reason", "bars"])
+        for t in trades:
+            w.writerow([fmt_ts(t["open_t"]), fmt_ts(t["close_t"]), t["dir"],
+                        "%.5f" % t["entry"], "%.5f" % t["sl"], "%.1f" % t["risk_pips"],
+                        "%.3f" % t["R"], t["reason"], t["bars"]])
+
+
+def print_diagnostics(diag, evaluated):
+    log("")
+    log("DIAGNOSTICS:")
+    log("  evaluations    : %d" % diag["evaluations"])
+    log("  waits          : %d (%.1f%%)" % (diag["waits"], 100.0 * diag["waits"] / max(1, diag["evaluations"])))
+    log("  buy signals    : %d" % diag["buys"])
+    log("  sell signals   : %d" % diag["sells"])
+    log("  buy candidates : %d (raw bull > raw bear, before threshold)" % diag["buy_candidates"])
+    log("  sell candidates: %d (raw bear > raw bull, before threshold)" % diag["sell_candidates"])
+    log("  signal ready   : %d (score >= required)" % diag["signal_ready"])
+    log("  entered        : %d" % diag["entered"])
+    log("  skipped (risk) : %d" % diag["skipped_risk"])
+    if diag["bull_scores"]:
+        bs = diag["bull_scores"]
+        log("  bull score     : min=%d max=%d avg=%.2f" % (min(bs), max(bs), sum(bs) / len(bs)))
+    if diag["bear_scores"]:
+        bs = diag["bear_scores"]
+        log("  bear score     : min=%d max=%d avg=%.2f" % (min(bs), max(bs), sum(bs) / len(bs)))
+    if diag["score_hist"]:
+        log("  score histogram of READY signals: %s" % dict(sorted(diag["score_hist"].items())))
+
+
+# ======================================================================
+# Main
+# ======================================================================
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--strategies", default="strategy")
+    ap.add_argument("--days-1h", type=float, default=730)
+    ap.add_argument("--days-15m", type=float, default=365)
+    ap.add_argument("--days-5m", type=float, default=365)
+    ap.add_argument("--days-1m", type=float, default=14)
+    ap.add_argument("--spread", type=float, default=config.BT_DEFAULT_SPREAD,
+                    help="spread in price units (USD for BTC)")
+    ap.add_argument("--slip", type=float, default=config.BT_DEFAULT_SLIP,
+                    help="slippage in price units (applied at entry and stop)")
+    ap.add_argument("--csv-dir", default="", help="load candles from this folder instead of downloading")
+    ap.add_argument("--data-dir", default="bt_data")
+    ap.add_argument("--out", default="bt_out")
+    args = ap.parse_args()
+
+    log("==========================================")
+    log("AYMAN TRADER - BACKTEST")
+    log("==========================================")
+
+    specs = [s.strip() for s in args.strategies.split(";") if s.strip()]
+    loaded = [load_strategy(s) for s in specs]
+
+    needed = []
+    for _, mod, _ in loaded:
+        for tf in list(getattr(mod, "NEEDS", DEFAULT_NEEDS)) + [getattr(mod, "BASE_TF", "5M")]:
+            if tf not in needed:
+                needed.append(tf)
+    days = {"1H": args.days_1h, "15M": args.days_15m, "5M": args.days_5m, "1M": args.days_1m}
+    targets = {tf: target_bars(tf, days[tf]) for tf in needed}
+    log("Timeframes: %s" % ", ".join("%s (%d bars)" % (tf, targets[tf]) for tf in needed))
+
+    # Auto-detect pre-downloaded CSV data
+    if not args.csv_dir and os.path.isdir(args.data_dir):
+        have = [tf for tf in needed if os.path.exists(os.path.join(args.data_dir, tf + ".csv"))]
+        if len(have) == len(needed):
+            log("Using existing CSV data from %s/" % args.data_dir)
+            args.csv_dir = args.data_dir
+
+    data = {}
+    if args.csv_dir:
+        for tf in needed:
+            bars = load_csv(args.csv_dir, tf)
+            if not bars:
+                raise SystemExit("Missing %s.csv in %s" % (tf, args.csv_dir))
+            data[tf] = bars[-targets[tf]:]
+            log("%s loaded: %d candles (%s -> %s)" % (tf, len(data[tf]),
+                fmt_ts(data[tf][0]["t"]), fmt_ts(data[tf][-1]["t"])))
     else:
-        print("  no scored opportunities")
-    print("Raw BUY score histogram:")
-    for score, count in sorted(buy_score_histogram.items(), key=lambda x: int(x[0])):
-        print(f"  BUY score {score}: {count}")
-    print("Raw SELL score histogram:")
-    for score, count in sorted(sell_score_histogram.items(), key=lambda x: int(x[0])):
-        print(f"  SELL score {score}: {count}")
-    print("Component occurrences and points:")
-    for key in sorted(component_counts):
-        print(f"  {key}: occurrences={component_counts[key]}, points={component_points.get(key, 0)}")
-    print("Market-state distributions:")
-    for state_key, states in state_counts.items():
-        print(f"  {state_key}: {states}")
-    print(f"[SAVED] {diagnostics_path}")
-    print(f"[SAVED] {component_path}")
-    print(f"[SAVED] {trades_path}")
-    print(f"[SAVED] {summary_path}")
-    print("\n[IMPORTANT] Trade volume is NOT calculated. PnL is simulated using risk cash "
-          "and R-multiples because broker contract-value conversion has not yet been verified.")
-    if args.spread == 0 and args.slippage == 0 and args.commission == 0:
-        print("[IMPORTANT] Run again with realistic spread/slippage/commission before assessing results.")
+        data = download(needed, targets)
+        for tf in needed:
+            save_csv(args.data_dir, tf, data[tf])
 
+    os.makedirs(args.out, exist_ok=True)
+    summary = []
+    log("")
+    log("Spread %.2f %s | slippage %.2f %s | one trade at a time | SL checked before TP in same candle"
+        % (args.spread, config.UNIT, args.slip, config.UNIT))
 
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description="AYMAN TRADER BTC historical backtest"
-    )
-    parser.add_argument("--m1", default=DEFAULT_FILES["M1"])
-    parser.add_argument("--m5", default=DEFAULT_FILES["M5"])
-    parser.add_argument("--m15", default=DEFAULT_FILES["M15"])
-    parser.add_argument("--h1", default=DEFAULT_FILES["H1"])
-    parser.add_argument("--capital", type=float, default=1000.0)
-    parser.add_argument("--risk-percent", type=float, default=0.5)
-    parser.add_argument("--max-daily-trades", type=int, default=3)
-    parser.add_argument("--min-score", type=int, default=7)
-    parser.add_argument("--spread", type=float, default=0.0,
-                        help="Full spread in BTC price units; zero is unrealistic")
-    parser.add_argument("--slippage", type=float, default=0.0,
-                        help="Adverse slippage in BTC price units per side")
-    parser.add_argument("--commission", type=float, default=0.0,
-                        help="Cash commission per side per trade")
-    parser.add_argument("--max-entry-gap-minutes", type=float, default=5.0)
-    parser.add_argument("--output", default="backtest_results")
-    return parser.parse_args()
+    for spec in specs:
+        name, mod, applied = load_strategy(spec)
+        label = name + (" [%s]" % ", ".join(applied) if applied else "")
+        log("")
+        log("------------------------------------------")
+        log("STRATEGY: %s" % label)
+        t0 = time.time()
+        trades, base, reasons, diag = simulate(mod, data, args.spread, args.slip)
+        full = stats(trades, base)
+        cut = int(len(trades) * 0.7)
+        first = stats(trades[:cut], base)
+        second = stats(trades[cut:], base)
+        period = "%s -> %s" % (fmt_ts(data[base][0]["t"]), fmt_ts(data[base][-1]["t"]))
+        log("Period: %s (simulation %.0fs)" % (period, time.time() - t0))
+        log("ALL TRADES:")
+        for line in stats_lines(full):
+            log(line)
+        if full["n"] >= 10:
+            log("FIRST 70% OF TRADES (in-sample):")
+            for line in stats_lines(first):
+                log(line)
+            log("LAST 30% OF TRADES (out-of-sample):")
+            for line in stats_lines(second):
+                log(line)
+            v = verdict(full, first, second)
+        else:
+            v = "NOT ENOUGH TRADES (%d)" % full["n"]
+        log("VERDICT: %s" % v)
+        print_diagnostics(diag, diag["evaluations"])
+        if reasons:
+            log("")
+            log("WHY NO TRADE (top reasons over %d evaluations):" % diag["evaluations"])
+            for text, cnt in reasons.most_common(8):
+                log("  %5.1f%%  %s" % (cnt / max(1, diag["evaluations"]) * 100, text))
+        safe = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in spec)[:60]
+        write_trades(os.path.join(args.out, "trades_%s.csv" % safe), trades)
+        summary.append("%s | trades %d | win %.0f%% | PF %s | avg R %+.2f | %s" % (
+            label, full["n"], full.get("win_rate", 0),
+            ("inf" if full.get("pf") == float("inf") else "%.2f" % full.get("pf", 0)),
+            full.get("avg_r", 0), v.split(" - ")[0]))
+
+    log("")
+    log("==========================================")
+    log("SUMMARY")
+    for line in summary:
+        log(line)
+    with open(os.path.join(args.out, "summary.txt"), "w") as f:
+        f.write("\n".join(summary) + "\n")
+    log("")
+    log("Trade lists saved in %s/ (download them from the workflow Artifacts)" % args.out)
+    return 0
 
 
 if __name__ == "__main__":
     try:
-        run_backtest(parse_args())
-    except Exception as exc:
-        print(f"\n[BACKTEST FAILED] {exc}")
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:
+        import traceback
+        log("ERROR: %s: %s" % (type(e).__name__, e))
+        log(traceback.format_exc())
         sys.exit(1)
