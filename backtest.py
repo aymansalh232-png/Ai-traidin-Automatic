@@ -65,6 +65,15 @@ def _parse_time(val):
     except ValueError:
         pass
     
+    # Try ISO format first (handles 2025-12-06 13:00:00+00:00)
+    try:
+        dt = datetime.fromisoformat(val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        pass
+
     formats = [
         "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
         "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y.%m.%d",
@@ -516,7 +525,7 @@ def main():
             log("%s loaded: %d candles (%s -> %s)" % (tf, len(data[tf]),
                 fmt_ts(data[tf][0]["t"]), fmt_ts(data[tf][-1]["t"])))
     else:
-        raise SystemExit("No CSV data found in bt_data or data folders, and download is disabled to save time.")
+        raise SystemExit("No CSV data found in bt_data or data folders.")
 
     os.makedirs(args.out, exist_ok=True)
     summary = []
