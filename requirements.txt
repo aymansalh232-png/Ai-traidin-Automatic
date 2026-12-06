@@ -1,4 +1,6 @@
-pandas
-numpy
 ctrader-open-api
-service-identity
+twisted
+protobuf
+requests
+numpy
+pandas
