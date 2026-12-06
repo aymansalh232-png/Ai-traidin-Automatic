@@ -1,22 +1,3 @@
-"""
-AYMAN TRADER - Multi-engine BTC/USD strategy.
-
-Engines (max 13 points):
-  H1 trend            : 0 / 1 / 2
-  M15 trend           : 0 / 1 / 2
-  M15 FVG             : 0 / 2
-  M15 Order Block     : 0 / 2
-  M15 Liquidity Sweep : 0 / 2
-  M5 RSI momentum     : 0 / 1 / 2
-  ATR volatility      : 0 / 1
-Entry requires score >= MIN_SIGNAL_SCORE (7). Counter-trend needs +2.
-
-NO LOOKAHEAD:
-  - analyze() copies snap, then drops any candle whose close time
-    (t + TF_SECONDS[tf]) is strictly AFTER T = close of last base candle.
-  - All indicator windows therefore only see fully-closed data.
-"""
-
 import time
 
 import config
@@ -42,11 +23,13 @@ ATR_SL_MULT = 2.0
 FVG_LOOKBACK = 40
 OB_LOOKBACK = 40
 SWEEP_LOOKBACK = 40
-TP1_R = 1.5
-TP2_R = 3.0
-TP3_R = 5.0
-TREND_MIN_SEP_PCT = 0.05
 
+# --- التعديلات الجديدة هنا ---
+TP1_R = 2.0
+TP2_R = 4.0
+TP3_R = 6.0
+TREND_MIN_SEP_PCT = 0.10
+# ----------------------------
 
 def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
     return {
@@ -66,7 +49,6 @@ def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
 
 
 def _sanitize(snap):
-    """Return a fresh dict whose lists contain only candles closed by T."""
     base_arr = list(snap.get(BASE_TF) or [])
     if not base_arr:
         return None, None
@@ -105,7 +87,7 @@ def analyze(snap, bid, ask):
     bull, bear = 0, 0
     rb, rs = [], []
 
-    # ---- 1) H1 trend (0-2) ----
+    # 1) H1 trend
     h1_trend, h1_info = detect_trend(c1h, EMA_FAST, EMA_SLOW, TREND_MIN_SEP_PCT)
     market.append("H1: %s | %s" % (h1_trend, h1_info))
     if h1_trend == "BULLISH":
@@ -113,9 +95,9 @@ def analyze(snap, bid, ask):
     elif h1_trend == "BEARISH":
         bear += 2; rs.append("H1 trend BEARISH (%s)" % h1_info)
     else:
-        bull += 1; bear += 1  # neutral helps neither side fully
+        bull += 1; bear += 1
 
-    # ---- 2) M15 trend (0-2) ----
+    # 2) M15 trend
     m15_trend, m15_info = detect_trend(c15, EMA_FAST, EMA_SLOW, TREND_MIN_SEP_PCT)
     market.append("M15: %s | %s" % (m15_trend, m15_info))
     if m15_trend == "BULLISH":
@@ -125,7 +107,7 @@ def analyze(snap, bid, ask):
     else:
         bull += 1; bear += 1
 
-    # ---- 3) FVG on M15 (0 or 2) ----
+    # 3) FVG
     fvg_b = detect_fvg(c15, "BUY", FVG_LOOKBACK)
     fvg_s = detect_fvg(c15, "SELL", FVG_LOOKBACK)
     if fvg_b:
@@ -137,10 +119,9 @@ def analyze(snap, bid, ask):
     else:
         market.append("FVG: NONE")
 
-    # ---- 4) Order Block on M15 (0 or 2) ----
+    # 4) Order Block
     ob_b = detect_order_block(c15, "BUY", OB_LOOKBACK)
     ob_s = detect_order_block(c15, "SELL", OB_LOOKBACK)
-    # Choose the more recent of the two
     if ob_b and (not ob_s or ob_b["index"] >= ob_s["index"]):
         bull += 2; rb.append("Bullish OB @ %.2f" % ob_b["mid"])
         market.append("OB: BULLISH @ %.2f" % ob_b["mid"])
@@ -150,7 +131,7 @@ def analyze(snap, bid, ask):
     else:
         market.append("OB: NONE")
 
-    # ---- 5) Liquidity sweep on M15 (0 or 2) ----
+    # 5) Liquidity Sweep
     sw_b = detect_liquidity_sweep(c15, "BUY", SWEEP_LOOKBACK)
     sw_s = detect_liquidity_sweep(c15, "SELL", SWEEP_LOOKBACK)
     if sw_b and (not sw_s or sw_b["index"] >= sw_s["index"]):
@@ -162,7 +143,7 @@ def analyze(snap, bid, ask):
     else:
         market.append("Sweep: NONE")
 
-    # ---- 6) M5 RSI momentum (0/1/2) ----
+    # 6) RSI
     rsi_val = rsi([c["c"] for c in c5], RSI_PERIOD)
     if rsi_val is None:
         market.append("RSI: N/A")
@@ -174,13 +155,11 @@ def analyze(snap, bid, ask):
             bear += 2; rs.append("RSI %.1f bearish momentum" % rsi_val)
         elif 48 <= rsi_val <= 52:
             bull += 1; bear += 1
-            market.append("RSI neutral")
 
-    # ---- 7) ATR volatility filter (0 or 1) ----
+    # 7) ATR
     atr_val = atr(c5, ATR_PERIOD)
     if atr_val is None or atr_val <= 0:
         return _wait(["ATR not ready"], market, price, spread, bull, bear)
-    # require ATR within a sane band relative to the last 100 candles avg
     recent_ranges = [c["h"] - c["l"] for c in c5[-100:]]
     avg_range = sum(recent_ranges) / len(recent_ranges) if recent_ranges else 0.0
     vol_ok = avg_range > 0 and 0.5 * avg_range <= atr_val <= 2.5 * avg_range
@@ -188,7 +167,7 @@ def analyze(snap, bid, ask):
     if vol_ok:
         bull += 1; bear += 1
 
-    # ---- decide direction ----
+    # Decision
     if bull > bear:
         direction = "BUY"
         score = bull
@@ -198,8 +177,7 @@ def analyze(snap, bid, ask):
         score = bear
         reasons = rs
     else:
-        return _wait(["Bull and bear tied (%d / %d)" % (bull, bear)],
-                     market, price, spread, bull, bear)
+        return _wait(["Bull and bear tied (%d / %d)" % (bull, bear)], market, price, spread, bull, bear)
 
     counter_trend = (direction == "BUY" and h1_trend == "BEARISH") or \
                     (direction == "SELL" and h1_trend == "BULLISH")
@@ -209,7 +187,6 @@ def analyze(snap, bid, ask):
         return _wait(["Score %d < required %d%s" % (score, required, " (counter-trend)" if counter_trend else "")],
                      market, price, spread, bull, bear, required)
 
-    # ---- SL / TP ----
     d = 1 if direction == "BUY" else -1
     entry = ask if d == 1 else bid
 
@@ -237,8 +214,7 @@ def analyze(snap, bid, ask):
     tp3 = entry + d * risk * TP3_R
 
     reasons = list(reasons)
-    reasons.append("Score %d/%d (required %d%s)" % (score, 13, required,
-                    ", counter-trend" if counter_trend else ""))
+    reasons.append("Score %d/%d (required %d%s)" % (score, 13, required, ", counter-trend" if counter_trend else ""))
     reasons.append("SL = %.2f %s (risk %.2f %s), TP1=%.2f TP2=%.2f TP3=%.2f"
                    % (risk, config.UNIT, risk, config.UNIT, tp1, tp2, tp3))
 
@@ -265,4 +241,4 @@ def analyze(snap, bid, ask):
         "market": market,
         "parts": [],
         "time": time.time(),
-    }
+  }
