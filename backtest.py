@@ -1,20 +1,5 @@
 """
 Backtest for AYMAN TRADER.
-
-Loads OHLC from CSV (bt_data/) or downloads from cTrader, then walks the
-BASE_TF candles and calls strategy.analyze() on each closed candle.
-
-No lookahead:
-  * base candles are provided as snap[base][:i+1]  (current one is CLOSED)
-  * other timeframes use bisect_right(close_times, T) so only bars closed
-    at/before T are included
-  * strategy.analyze() additionally self-truncates as a second safety net
-
-Usage:
-  python backtest.py --strategies strategy
-  python backtest.py --strategies "strategy:MIN_SIGNAL_SCORE=6|TP1_R=1.0"
-  python backtest.py --csv-dir bt_data --days-5m 365 --days-15m 365 --days-1h 365
-  python backtest.py --capital 1000 --risk-percent 0.5 --slippage 0 --commission 0 --output backtest_results
 """
 import argparse
 import bisect
@@ -48,8 +33,18 @@ def fmt_ts(t):
 
 
 # ======================================================================
-# CSV I/O
+# CSV I/O — accepts multiple file naming conventions
 # ======================================================================
+def get_candidates(tf):
+    """Return possible CSV filenames for a given timeframe."""
+    if tf == "1H":
+        return ["1H.csv", "H1.csv", "BITCOIN_H1.csv", "BITCOIN_1H.csv"]
+    if tf == "1M":
+        return ["1M.csv", "M1.csv", "BITCOIN_M1.csv", "BITCOIN_1M.csv"]
+    m = tf.replace("M", "")
+    return ["%s.csv" % tf, "M%s.csv" % m, "BITCOIN_M%s.csv" % m, "BITCOIN_%s.csv" % tf]
+
+
 def save_csv(directory, tf, bars):
     os.makedirs(directory, exist_ok=True)
     with open(os.path.join(directory, "%s.csv" % tf), "w", newline="") as f:
@@ -60,8 +55,13 @@ def save_csv(directory, tf, bars):
 
 
 def load_csv(directory, tf):
-    path = os.path.join(directory, "%s.csv" % tf)
-    if not os.path.exists(path):
+    path = None
+    for c in get_candidates(tf):
+        p = os.path.join(directory, c)
+        if os.path.exists(p):
+            path = p
+            break
+    if not path:
         return None
     bars = []
     with open(path) as f:
@@ -309,24 +309,15 @@ def simulate(mod, data, spread_pips, slip_pips):
     reasons_counter = collections.Counter()
 
     diag = {
-        "evaluations": 0,
-        "waits": 0,
-        "buys": 0,
-        "sells": 0,
-        "buy_candidates": 0,
-        "sell_candidates": 0,
-        "signal_ready": 0,
-        "entered": 0,
-        "skipped_risk": 0,
-        "bull_scores": [],
-        "bear_scores": [],
-        "score_hist": collections.Counter(),
+        "evaluations": 0, "waits": 0, "buys": 0, "sells": 0,
+        "buy_candidates": 0, "sell_candidates": 0, "signal_ready": 0,
+        "entered": 0, "skipped_risk": 0,
+        "bull_scores": [], "bear_scores": [], "score_hist": collections.Counter(),
     }
 
     for i in range(warmup, len(bars)):
         c = bars[i]
 
-        # ---- manage open position on this candle ----
         if pos is not None:
             d = pos["dir"]
             hi = c["h"] - half if d == 1 else c["h"] + half
@@ -368,7 +359,6 @@ def simulate(mod, data, spread_pips, slip_pips):
                 pos = None
             continue
 
-        # ---- look for a new signal at the close of this candle ----
         if (i - warmup) % eval_step != 0:
             continue
         T = c["t"] + TF_SEC[base]
@@ -527,8 +517,8 @@ def print_diagnostics(diag, evaluated):
         % (diag["waits"], 100.0 * diag["waits"] / max(1, diag["evaluations"])))
     log("  buy signals    : %d" % diag["buys"])
     log("  sell signals   : %d" % diag["sells"])
-    log("  buy candidates : %d (raw bull > raw bear, before threshold)" % diag["buy_candidates"])
-    log("  sell candidates: %d (raw bear > raw bull, before threshold)" % diag["sell_candidates"])
+    log("  buy candidates : %d" % diag["buy_candidates"])
+    log("  sell candidates: %d" % diag["sell_candidates"])
     log("  signal ready   : %d (score >= required)" % diag["signal_ready"])
     log("  entered        : %d" % diag["entered"])
     log("  skipped (risk) : %d" % diag["skipped_risk"])
@@ -590,12 +580,24 @@ def main():
     targets = {tf: target_bars(tf, days[tf]) for tf in needed}
     log("Timeframes: %s" % ", ".join("%s (%d bars)" % (tf, targets[tf]) for tf in needed))
 
-    # Auto-detect pre-downloaded CSV data
-    if not args.csv_dir and os.path.isdir(args.data_dir):
-        have = [tf for tf in needed if os.path.exists(os.path.join(args.data_dir, tf + ".csv"))]
-        if len(have) == len(needed):
-            log("Using existing CSV data from %s/" % args.data_dir)
-            args.csv_dir = args.data_dir
+    # ---- Auto-detect CSV data in bt_data/, data/, or current folder ----
+    if not args.csv_dir:
+        possible_dirs = [args.data_dir, "data", "."]
+        for d in possible_dirs:
+            if not os.path.isdir(d):
+                continue
+            log("Looking inside folder '%s'... found files: %s" % (d, os.listdir(d)))
+            missing = []
+            for tf in needed:
+                found = any(os.path.exists(os.path.join(d, c)) for c in get_candidates(tf))
+                if not found:
+                    missing.append(tf)
+            if not missing:
+                log("--> Using existing CSV data from %s/" % d)
+                args.csv_dir = d
+                break
+            else:
+                log("--> WARNING: %s/ exists but missing: %s" % (d, ", ".join(missing)))
 
     data = {}
     if args.csv_dir:
@@ -626,7 +628,6 @@ def main():
         t0 = time.time()
         trades, base, reasons, diag = simulate(mod, data, args.spread, args.slip)
 
-        # Apply commission as a fixed R cost per trade
         if args.commission > 0 and args.capital > 0 and args.risk_percent > 0:
             risk_amount_usd = args.capital * args.risk_percent / 100.0
             commission_r = args.commission / risk_amount_usd
