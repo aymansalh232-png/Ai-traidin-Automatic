@@ -249,7 +249,7 @@ def simulate(mod, data, spread_pips, slip_pips):
                     pos["R"] += 0.5 * pos["r1"]
                     pos["remain"] = 0.5
                     pos["tp1_hit"] = True
-                    pos["sl"] = pos["entry"]  # <--- نقل وقف الخسارة إلى نقطة الدخول
+                    pos["sl"] = pos["entry"]
                 
                 if pos["tp1_hit"] and d * (best - pos["tp2"]) >= 0:
                     pos["R"] += pos["remain"] * pos["r2"]
