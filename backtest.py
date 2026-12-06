@@ -34,10 +34,9 @@ def fmt_ts(t):
 
 
 # ======================================================================
-# CSV I/O — accepts multiple file naming conventions and column names
+# CSV I/O
 # ======================================================================
 def get_candidates(tf):
-    """Return possible CSV filenames for a given timeframe."""
     if tf == "1H":
         return ["1H.csv", "H1.csv", "BITCOIN_H1.csv", "BITCOIN_1H.csv"]
     if tf == "1M":
@@ -57,8 +56,6 @@ def save_csv(directory, tf, bars):
 
 def _parse_time(val):
     val = str(val).strip()
-    
-    # 1. Try numeric timestamp
     try:
         v = int(float(val))
         if v > 10000000000:
@@ -67,13 +64,11 @@ def _parse_time(val):
     except ValueError:
         pass
     
-    # 2. Ultimate string cleanup (chop off anything after the seconds, e.g. +00:00)
     if len(val) >= 19 and val[4] == '-' and val[7] == '-':
         val = val[:19]
     elif len(val) >= 10 and val[4] == '-' and val[7] == '-' and len(val) <= 10:
         val = val[:10]
         
-    # 3. Try standard formats
     formats = [
         "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
         "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y.%m.%d",
@@ -121,7 +116,6 @@ def load_csv(directory, tf):
             return None
         
         print("Reading %s... Headers found: %s" % (path, reader.fieldnames))
-        
         reader.fieldnames = [str(x).strip().lower().replace('<', '').replace('>', '') for x in reader.fieldnames]
         
         date_key = next((k for k in ['date'] if k in reader.fieldnames), None)
@@ -243,15 +237,20 @@ def simulate(mod, data, spread_pips, slip_pips):
             closed = False
 
             if d * (worst - pos["sl"]) <= 0:
-                loss = -(pos["risk"] + slip) / pos["risk"]
-                pos["R"] += pos["remain"] * loss
-                pos["reason"] = "SL"
+                if pos["tp1_hit"]:
+                    loss_r = -(slip) / pos["risk"]
+                else:
+                    loss_r = -(pos["risk"] + slip) / pos["risk"]
+                pos["R"] += pos["remain"] * loss_r
+                pos["reason"] = "SL (BE)" if pos["tp1_hit"] else "SL"
                 closed = True
             else:
                 if not pos["tp1_hit"] and d * (best - pos["tp1"]) >= 0:
                     pos["R"] += 0.5 * pos["r1"]
                     pos["remain"] = 0.5
                     pos["tp1_hit"] = True
+                    pos["sl"] = pos["entry"]  # <--- نقل وقف الخسارة إلى نقطة الدخول
+                
                 if pos["tp1_hit"] and d * (best - pos["tp2"]) >= 0:
                     pos["R"] += pos["remain"] * pos["r2"]
                     pos["remain"] = 0.0
@@ -460,19 +459,12 @@ def main():
     ap.add_argument("--days-15m", type=float, default=365)
     ap.add_argument("--days-5m", type=float, default=365)
     ap.add_argument("--days-1m", type=float, default=14)
-    ap.add_argument("--spread", type=float, default=config.BT_DEFAULT_SPREAD,
-                    help="spread in price units (USD for BTC)")
-    ap.add_argument("--slip", "--slippage", type=float, default=config.BT_DEFAULT_SLIP,
-                    dest="slip",
-                    help="slippage in price units (applied at entry and stop)")
-    ap.add_argument("--capital", type=float, default=1000.0,
-                    help="starting capital in USD (used only with --commission)")
-    ap.add_argument("--risk-percent", type=float, default=1.0,
-                    help="risk per trade as %% of capital (equity curve)")
-    ap.add_argument("--commission", type=float, default=0.0,
-                    help="round-trip commission in USD per trade")
-    ap.add_argument("--csv-dir", default="",
-                    help="load candles from this folder instead of downloading")
+    ap.add_argument("--spread", type=float, default=config.BT_DEFAULT_SPREAD)
+    ap.add_argument("--slip", "--slippage", type=float, default=config.BT_DEFAULT_SLIP, dest="slip")
+    ap.add_argument("--capital", type=float, default=1000.0)
+    ap.add_argument("--risk-percent", type=float, default=1.0)
+    ap.add_argument("--commission", type=float, default=0.0)
+    ap.add_argument("--csv-dir", default="")
     ap.add_argument("--data-dir", default="bt_data")
     ap.add_argument("--out", "--output", default="bt_out", dest="out")
     args = ap.parse_args()
@@ -495,24 +487,19 @@ def main():
     targets = {tf: target_bars(tf, days[tf]) for tf in needed}
     log("Timeframes: %s" % ", ".join("%s (%d bars)" % (tf, targets[tf]) for tf in needed))
 
-    # ---- Auto-detect CSV data in bt_data/ ----
     if not args.csv_dir:
         possible_dirs = [args.data_dir, "data", "."]
         for d in possible_dirs:
             if not os.path.isdir(d):
                 continue
-            log("Looking inside folder '%s'... found files: %s" % (d, os.listdir(d)))
             missing = []
             for tf in needed:
                 found = any(os.path.exists(os.path.join(d, c)) for c in get_candidates(tf))
                 if not found:
                     missing.append(tf)
             if not missing:
-                log("--> Using existing CSV data from %s/" % d)
                 args.csv_dir = d
                 break
-            else:
-                log("--> WARNING: %s/ exists but missing: %s" % (d, ", ".join(missing)))
 
     data = {}
     if args.csv_dir:
@@ -528,9 +515,6 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     summary = []
-    log("")
-    log("Spread %.2f %s | slippage %.2f %s | one trade at a time | SL checked before TP in same candle"
-        % (args.spread, config.UNIT, args.slip, config.UNIT))
 
     for spec in specs:
         name, mod, applied = load_strategy(spec)
@@ -546,8 +530,6 @@ def main():
             commission_r = args.commission / risk_amount_usd
             for t in trades:
                 t["R"] -= commission_r
-            log("Commission applied: %.4f R per trade (%.2f USD / %.2f USD risk)"
-                % (commission_r, args.commission, risk_amount_usd))
 
         full = stats(trades, base, args.risk_percent)
         cut = int(len(trades) * 0.7)
