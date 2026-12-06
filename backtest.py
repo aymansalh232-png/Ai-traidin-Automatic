@@ -14,6 +14,7 @@ Usage:
   python backtest.py --strategies strategy
   python backtest.py --strategies "strategy:MIN_SIGNAL_SCORE=6|TP1_R=1.0"
   python backtest.py --csv-dir bt_data --days-5m 365 --days-15m 365 --days-1h 365
+  python backtest.py --capital 1000 --risk-percent 0.5 --slippage 0 --commission 0 --output backtest_results
 """
 import argparse
 import bisect
@@ -77,7 +78,7 @@ def target_bars(tf, days):
 
 
 # ======================================================================
-# Download (cTrader Demo) — unchanged from your working version
+# Download (cTrader Demo)
 # ======================================================================
 def download(tfs, targets):
     from twisted.internet import reactor
@@ -281,7 +282,8 @@ def load_strategy(spec):
         setattr(mod, k, type(cur)(float(v)) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else v)
         applied.append("%s=%s" % (k, getattr(mod, k)))
     return name, mod, applied
-  # ======================================================================
+ 
+# ======================================================================
 # Simulation
 # ======================================================================
 def simulate(mod, data, spread_pips, slip_pips):
@@ -438,10 +440,10 @@ def simulate(mod, data, spread_pips, slip_pips):
 # ======================================================================
 # Stats
 # ======================================================================
-def stats(trades, base):
+def stats(trades, base, risk_percent=1.0):
     n = len(trades)
     if n == 0:
-        return {"n": 0}
+        return {"n": 0, "risk_pct": risk_percent}
     rs = [t["R"] for t in trades]
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r < 0]
@@ -461,8 +463,9 @@ def stats(trades, base):
             streak = 0
 
     eq, eq_peak, eq_dd = 100.0, 100.0, 0.0
+    risk_frac = risk_percent / 100.0
     for r in rs:
-        eq *= 1 + 0.01 * r
+        eq *= 1 + risk_frac * r
         eq_peak = max(eq_peak, eq)
         eq_dd = max(eq_dd, (eq_peak - eq) / eq_peak * 100)
 
@@ -473,6 +476,7 @@ def stats(trades, base):
         "per_month": n / (span_days / 30.4),
         "avg_hours": sum(t["bars"] for t in trades) / n * TF_SEC[base] / 3600.0,
         "avg_sl_pips": sum(t["risk_pips"] for t in trades) / n,
+        "risk_pct": risk_percent,
     }
 
 
@@ -484,7 +488,8 @@ def stats_lines(s):
         "  trades: %d (%.1f per month) | win rate: %.1f%%" % (s["n"], s["per_month"], s["win_rate"]),
         "  profit factor: %s | avg R per trade: %+.2f | total: %+.1f R" % (pf, s["avg_r"], s["total_r"]),
         "  max drawdown: %.1f R | longest losing streak: %d" % (s["max_dd_r"], s["max_streak"]),
-        "  with 1%% risk/trade: %+.1f%% return, max drawdown %.1f%%" % (s["ret_1pct"], s["dd_1pct"]),
+        "  with %g%% risk/trade: %+.1f%% return, max drawdown %.1f%%"
+            % (s.get("risk_pct", 1.0), s["ret_1pct"], s["dd_1pct"]),
         "  avg SL: %.2f %s | avg time in trade: %.1f h" % (s["avg_sl_pips"], config.UNIT, s["avg_hours"]),
     ]
 
@@ -506,7 +511,8 @@ def verdict(full, a, b):
 def write_trades(path, trades):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["open_time_utc", "close_time_utc", "dir", "entry", "sl", "risk_pips", "R", "reason", "bars"])
+        w.writerow(["open_time_utc", "close_time_utc", "dir", "entry", "sl",
+                    "risk_pips", "R", "reason", "bars"])
         for t in trades:
             w.writerow([fmt_ts(t["open_t"]), fmt_ts(t["close_t"]), t["dir"],
                         "%.5f" % t["entry"], "%.5f" % t["sl"], "%.1f" % t["risk_pips"],
@@ -517,7 +523,8 @@ def print_diagnostics(diag, evaluated):
     log("")
     log("DIAGNOSTICS:")
     log("  evaluations    : %d" % diag["evaluations"])
-    log("  waits          : %d (%.1f%%)" % (diag["waits"], 100.0 * diag["waits"] / max(1, diag["evaluations"])))
+    log("  waits          : %d (%.1f%%)"
+        % (diag["waits"], 100.0 * diag["waits"] / max(1, diag["evaluations"])))
     log("  buy signals    : %d" % diag["buys"])
     log("  sell signals   : %d" % diag["sells"])
     log("  buy candidates : %d (raw bull > raw bear, before threshold)" % diag["buy_candidates"])
@@ -527,12 +534,15 @@ def print_diagnostics(diag, evaluated):
     log("  skipped (risk) : %d" % diag["skipped_risk"])
     if diag["bull_scores"]:
         bs = diag["bull_scores"]
-        log("  bull score     : min=%d max=%d avg=%.2f" % (min(bs), max(bs), sum(bs) / len(bs)))
+        log("  bull score     : min=%d max=%d avg=%.2f"
+            % (min(bs), max(bs), sum(bs) / len(bs)))
     if diag["bear_scores"]:
         bs = diag["bear_scores"]
-        log("  bear score     : min=%d max=%d avg=%.2f" % (min(bs), max(bs), sum(bs) / len(bs)))
+        log("  bear score     : min=%d max=%d avg=%.2f"
+            % (min(bs), max(bs), sum(bs) / len(bs)))
     if diag["score_hist"]:
-        log("  score histogram of READY signals: %s" % dict(sorted(diag["score_hist"].items())))
+        log("  score histogram of READY signals: %s"
+            % dict(sorted(diag["score_hist"].items())))
 
 
 # ======================================================================
@@ -547,16 +557,26 @@ def main():
     ap.add_argument("--days-1m", type=float, default=14)
     ap.add_argument("--spread", type=float, default=config.BT_DEFAULT_SPREAD,
                     help="spread in price units (USD for BTC)")
-    ap.add_argument("--slip", type=float, default=config.BT_DEFAULT_SLIP,
+    ap.add_argument("--slip", "--slippage", type=float, default=config.BT_DEFAULT_SLIP,
+                    dest="slip",
                     help="slippage in price units (applied at entry and stop)")
-    ap.add_argument("--csv-dir", default="", help="load candles from this folder instead of downloading")
+    ap.add_argument("--capital", type=float, default=1000.0,
+                    help="starting capital in USD (used only with --commission)")
+    ap.add_argument("--risk-percent", type=float, default=1.0,
+                    help="risk per trade as %% of capital (equity curve)")
+    ap.add_argument("--commission", type=float, default=0.0,
+                    help="round-trip commission in USD per trade")
+    ap.add_argument("--csv-dir", default="",
+                    help="load candles from this folder instead of downloading")
     ap.add_argument("--data-dir", default="bt_data")
-    ap.add_argument("--out", default="bt_out")
+    ap.add_argument("--out", "--output", default="bt_out", dest="out")
     args = ap.parse_args()
 
     log("==========================================")
     log("AYMAN TRADER - BACKTEST")
     log("==========================================")
+    log("Capital: %.2f USD | risk/trade: %.2f%% | spread: %.2f USD | slip: %.2f USD | commission: %.2f USD/trade"
+        % (args.capital, args.risk_percent, args.spread, args.slip, args.commission))
 
     specs = [s.strip() for s in args.strategies.split(";") if s.strip()]
     loaded = [load_strategy(s) for s in specs]
@@ -605,10 +625,20 @@ def main():
         log("STRATEGY: %s" % label)
         t0 = time.time()
         trades, base, reasons, diag = simulate(mod, data, args.spread, args.slip)
-        full = stats(trades, base)
+
+        # Apply commission as a fixed R cost per trade
+        if args.commission > 0 and args.capital > 0 and args.risk_percent > 0:
+            risk_amount_usd = args.capital * args.risk_percent / 100.0
+            commission_r = args.commission / risk_amount_usd
+            for t in trades:
+                t["R"] -= commission_r
+            log("Commission applied: %.4f R per trade (%.2f USD / %.2f USD risk)"
+                % (commission_r, args.commission, risk_amount_usd))
+
+        full = stats(trades, base, args.risk_percent)
         cut = int(len(trades) * 0.7)
-        first = stats(trades[:cut], base)
-        second = stats(trades[cut:], base)
+        first = stats(trades[:cut], base, args.risk_percent)
+        second = stats(trades[cut:], base, args.risk_percent)
         period = "%s -> %s" % (fmt_ts(data[base][0]["t"]), fmt_ts(data[base][-1]["t"]))
         log("Period: %s (simulation %.0fs)" % (period, time.time() - t0))
         log("ALL TRADES:")
