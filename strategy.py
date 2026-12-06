@@ -1,201 +1,268 @@
-import numpy as np
-import pandas as pd
-from dataclasses import dataclass
+"""
+AYMAN TRADER - Multi-engine BTC/USD strategy.
 
-@dataclass
-class StrategyConfig:
-    risk_percent: float = 0.5
-    max_daily_trades: int = 3
-    min_score: int = 7
-    max_spread_atr: float = 0.15
-    atr_sl_multiplier: float = 1.5
-    reward_ratio: float = 2.0
-    require_h1_alignment: bool = True
+Engines (max 13 points):
+  H1 trend            : 0 / 1 / 2
+  M15 trend           : 0 / 1 / 2
+  M15 FVG             : 0 / 2
+  M15 Order Block     : 0 / 2
+  M15 Liquidity Sweep : 0 / 2
+  M5 RSI momentum     : 0 / 1 / 2
+  ATR volatility      : 0 / 1
+Entry requires score >= MIN_SIGNAL_SCORE (7). Counter-trend needs +2.
 
-class AymanTraderBTC:
-    """Causal multi-timeframe BTC strategy. All inputs must be CLOSED candles."""
-    def __init__(self, risk_percent=0.5, max_daily_trades=3, min_score=7, contract_size=1):
-        self.config = StrategyConfig(risk_percent, max_daily_trades, min_score)
-        self.contract_size = contract_size
+NO LOOKAHEAD:
+  - analyze() copies snap, then drops any candle whose close time
+    (t + TF_SECONDS[tf]) is strictly AFTER T = close of last base candle.
+  - All indicator windows therefore only see fully-closed data.
+"""
 
-    def prepare_data(self, df):
-        if not isinstance(df, pd.DataFrame): raise TypeError('Input must be a pandas DataFrame')
-        required=['open','high','low','close']
-        if any(c not in df.columns for c in required): raise ValueError('Missing OHLC columns')
-        d=df.copy()
-        for c in required: d[c]=pd.to_numeric(d[c],errors='coerce')
-        d=d.dropna(subset=required).reset_index(drop=True)
-        if len(d)<3: raise ValueError('At least 3 candles are required')
-        bad=(d.high<d.low)|(d.high<d.open)|(d.high<d.close)|(d.low>d.open)|(d.low>d.close)|(d[['open','high','low','close']]<=0).any(axis=1)
-        if bad.any(): raise ValueError('Invalid OHLC candle data')
-        return d
+import time
 
-    def calculate_indicators(self, df):
-        d=self.prepare_data(df)
-        for n in (20,50,200): d[f'EMA_{n}']=d.close.ewm(span=n,adjust=False,min_periods=n).mean()
-        delta=d.close.diff(); gain=delta.clip(lower=0); loss=-delta.clip(upper=0)
-        ag=gain.ewm(alpha=1/14,adjust=False,min_periods=14).mean(); al=loss.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-        rs=ag/al.replace(0,np.nan); d['RSI']=100-100/(1+rs)
-        d.loc[(al==0)&(ag>0),'RSI']=100; d.loc[(ag==0)&(al>0),'RSI']=0; d.loc[(ag==0)&(al==0),'RSI']=50
-        pc=d.close.shift(); tr=pd.concat([d.high-d.low,(d.high-pc).abs(),(d.low-pc).abs()],axis=1).max(axis=1)
-        d['ATR']=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-        d['VOLUME_MA']=pd.to_numeric(d.volume,errors='coerce').rolling(20).mean() if 'volume' in d else np.nan
-        return d
+import config
+from indicators import (
+    ema, atr, rsi, swing_low, swing_high,
+    detect_trend, detect_fvg, detect_order_block, detect_liquidity_sweep,
+)
 
-    # 3. Trend detection engine
-    def detect_trend(self, df):
-        r=df.iloc[-1]
-        if not np.isfinite(r.get('EMA_200',np.nan)) or not np.isfinite(r.get('RSI',np.nan)): return {'direction':'NEUTRAL','strength':0}
-        bull=r.close>r.EMA_50 and r.EMA_50>r.EMA_200 and r.RSI>=50
-        bear=r.close<r.EMA_50 and r.EMA_50<r.EMA_200 and r.RSI<=50
-        if bull:return {'direction':'BULLISH','strength':2}
-        if bear:return {'direction':'BEARISH','strength':2}
-        if r.close>r.EMA_50 and r.EMA_50>r.EMA_200:return {'direction':'BULLISH','strength':1}
-        if r.close<r.EMA_50 and r.EMA_50<r.EMA_200:return {'direction':'BEARISH','strength':1}
-        return {'direction':'NEUTRAL','strength':0}
+# ---- backtest metadata ----
+BASE_TF = "5M"
+NEEDS = ["5M", "15M", "1H"]
+SNAP_BARS = {"5M": 220, "15M": 220, "1H": 220}
+WARMUP = 2600
+EVAL_STEP = 1
+MAX_HOLD_BARS = 288
 
-    # 4. Market structure engine: pivots become visible only after two bars confirm them.
-    def _confirmed_pivots(self, df, side, lookback=80):
-        vals=df[side].to_numpy(dtype=float)
-        if len(vals)<5: return []
-        windows=np.lib.stride_tricks.sliding_window_view(vals,5)
-        centers=vals[2:-2]
-        if side=='high': mask=(centers==windows.max(axis=1)) & ((windows==centers[:,None]).sum(axis=1)==1)
-        else: mask=(centers==windows.min(axis=1)) & ((windows==centers[:,None]).sum(axis=1)==1)
-        indices=np.flatnonzero(mask)+2
-        indices=indices[indices>=max(2,len(vals)-2-lookback)]
-        return [(int(i),float(vals[i])) for i in indices]
-    def detect_market_structure(self, df):
-        d=df; hs=self._confirmed_pivots(d,'high'); ls=self._confirmed_pivots(d,'low'); close=float(d.close.iloc[-1])
-        result={'structure':'RANGE','bos':None,'choch':None,'last_high':None,'last_low':None}
-        if hs: result['last_high']=float(hs[-1][1])
-        if ls: result['last_low']=float(ls[-1][1])
-        bull=len(hs)>=2 and len(ls)>=2 and hs[-1][1]>hs[-2][1] and ls[-1][1]>ls[-2][1]
-        bear=len(hs)>=2 and len(ls)>=2 and hs[-1][1]<hs[-2][1] and ls[-1][1]<ls[-2][1]
-        if bull: result['structure']='BULLISH'
-        elif bear: result['structure']='BEARISH'
-        # BOS is a close beyond the most recent confirmed swing, regardless of full trend classification.
-        if result['last_high'] is not None and close>result['last_high']: result['bos']='BULLISH'
-        if result['last_low'] is not None and close<result['last_low']: result['bos']='BEARISH'
-        if result['structure']=='BULLISH' and result['bos']=='BEARISH': result['choch']='BEARISH'
-        elif result['structure']=='BEARISH' and result['bos']=='BULLISH': result['choch']='BULLISH'
-        return result
+# ---- strategy parameters (overridable from backtest.py) ----
+EMA_FAST = 20
+EMA_SLOW = 50
+RSI_PERIOD = 14
+ATR_PERIOD = 14
+ATR_SL_MULT = 2.0
+FVG_LOOKBACK = 40
+OB_LOOKBACK = 40
+SWEEP_LOOKBACK = 40
+TP1_R = 1.5
+TP2_R = 3.0
+TP3_R = 5.0
+TREND_MIN_SEP_PCT = 0.05
 
-    # 5. Liquidity sweep engine
-    def detect_liquidity_sweep(self, df):
-        d=df
-        if len(d)<12:return {'signal':None,'level':None,'strength':0}
-        c=d.iloc[-1]; prev=d.iloc[-min(21,len(d)-1):-1]
-        hi=float(prev.high.max()); lo=float(prev.low.min())
-        bull=c.low<lo and c.close>lo; bear=c.high>hi and c.close<hi
-        if bull and bear:return {'signal':None,'level':None,'strength':0}
-        if bull:return {'signal':'BULLISH','level':lo,'strength':1}
-        if bear:return {'signal':'BEARISH','level':hi,'strength':1}
-        return {'signal':None,'level':None,'strength':0}
 
-    # 6. FVG engine: recent gaps, invalidated gaps excluded; no future candles.
-    def detect_fvg(self, df):
-        d=df
-        if len(d)<3:return None
-        start=max(2,len(d)-25)
-        for i in range(len(d)-1,start-1,-1):
-            a=d.iloc[i-2]; c=d.iloc[i]
-            if c.low>a.high:
-                bottom=float(a.high); top=float(c.low)
-                later=d.iloc[i+1:]
-                if len(later) and (later.low.min()<=bottom): continue
-                return {'direction':'BULLISH','bottom':bottom,'top':top,'size':top-bottom,'index':i}
-            if c.high<a.low:
-                bottom=float(c.high); top=float(a.low)
-                later=d.iloc[i+1:]
-                if len(later) and (later.high.max()>=top): continue
-                return {'direction':'BEARISH','bottom':bottom,'top':top,'size':top-bottom,'index':i}
-        return None
+def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
+    return {
+        "signal": "WAIT",
+        "reasons": reasons,
+        "market": market,
+        "price": price,
+        "spread_pips": spread,
+        "score": 0,
+        "raw_bull_score": bull,
+        "raw_bear_score": bear,
+        "required_score": required,
+        "direction_chosen": "NEUTRAL",
+        "confidence": 0,
+        "time": time.time(),
+    }
 
-    # 7. Order block engine
-    def detect_order_block(self, df):
-        d=self.calculate_indicators(df) if 'ATR' not in df else df
-        if len(d)<8:return None
-        # Search confirmed displacement candles in the recent 20 bars.
-        for j in range(len(d)-1,max(2,len(d)-21),-1):
-            impulse=d.iloc[j]; base=d.iloc[j-1]
-            # Compare each impulse with ATR available at that candle, not today's ATR.
-            atr=float(d.ATR.iloc[j])
-            if not np.isfinite(atr) or atr<=0 or abs(impulse.close-impulse.open)<atr*0.8: continue
-            if impulse.close>impulse.open and base.close<base.open and impulse.close>base.high:
-                later=d.iloc[j+1:]
-                if len(later) and later.close.min()<base.low: continue
-                return {'direction':'BULLISH','bottom':float(base.low),'top':float(base.open),'index':j-1}
-            if impulse.close<impulse.open and base.close>base.open and impulse.close<base.low:
-                later=d.iloc[j+1:]
-                if len(later) and later.close.max()>base.high: continue
-                return {'direction':'BEARISH','bottom':float(base.open),'top':float(base.high),'index':j-1}
-        return None
 
-    # 8. Entry engine. Components are confluence, not mandatory checkboxes.
-    def detect_entry(self, trend_1h, structure_15m, sweep_15m, fvg_5m, order_block_5m, df_1m):
-        buy={}; sell={}
-        def put(side,name,pts): (buy if side=='BUY' else sell).__setitem__(name,pts)
-        if trend_1h['direction'] in ('BULLISH','BEARISH'): put('BUY' if trend_1h['direction']=='BULLISH' else 'SELL','trend_1h',2 if trend_1h.get('strength',1)>=2 else 1)
-        if structure_15m['structure'] in ('BULLISH','BEARISH'): put('BUY' if structure_15m['structure']=='BULLISH' else 'SELL','structure_15m',2)
-        for key in ('bos','choch'):
-            val=structure_15m.get(key)
-            if val in ('BULLISH','BEARISH'): put('BUY' if val=='BULLISH' else 'SELL',key+'_15m',2)
-        if sweep_15m.get('signal') in ('BULLISH','BEARISH'): put('BUY' if sweep_15m['signal']=='BULLISH' else 'SELL','liquidity_sweep_15m',2)
-        if fvg_5m: put('BUY' if fvg_5m['direction']=='BULLISH' else 'SELL','fvg_5m',1)
-        if order_block_5m: put('BUY' if order_block_5m['direction']=='BULLISH' else 'SELL','order_block_5m',1)
-        if len(df_1m)>=2:
-            c=df_1m.iloc[-1]; p=df_1m.iloc[-2]
-            if c.close>c.open and c.close>p.high: put('BUY','candle_confirmation_1m',2)
-            elif c.close<c.open and c.close<p.low: put('SELL','candle_confirmation_1m',2)
-            rsi=float(c.RSI) if 'RSI' in c and np.isfinite(c.RSI) else 50
-            if 52<=rsi<=72:put('BUY','rsi_1m',1)
-            elif 28<=rsi<=48:put('SELL','rsi_1m',1)
-        bs=sum(buy.values()); ss=sum(sell.values())
-        # H1 is the regime filter: do not enter against the established higher-timeframe trend.
-        aligned_buy = (not self.config.require_h1_alignment or trend_1h['direction']=='BULLISH')
-        aligned_sell = (not self.config.require_h1_alignment or trend_1h['direction']=='BEARISH')
-        if aligned_buy and bs>=self.config.min_score and bs>ss:
-            return {'direction':'BUY','score':bs,'buy_score':bs,'sell_score':ss,'components_buy':buy,'components_sell':sell,'reasons':list(buy)}
-        if aligned_sell and ss>=self.config.min_score and ss>bs:
-            return {'direction':'SELL','score':ss,'buy_score':bs,'sell_score':ss,'components_buy':buy,'components_sell':sell,'reasons':list(sell)}
-        return {'direction':'WAIT','score':max(bs,ss),'buy_score':bs,'sell_score':ss,'components_buy':buy,'components_sell':sell,'reasons':[]}
+def _sanitize(snap):
+    """Return a fresh dict whose lists contain only candles closed by T."""
+    base_arr = list(snap.get(BASE_TF) or [])
+    if not base_arr:
+        return None, None
+    T = base_arr[-1]["t"] + config.TF_SECONDS[BASE_TF]
+    clean = {}
+    for tf in ("1M", "5M", "15M", "1H"):
+        arr = list(snap.get(tf) or [])
+        sec = config.TF_SECONDS[tf]
+        clean[tf] = [c for c in arr if c["t"] + sec <= T]
+    return clean, T
 
-    # 9. Risk engine: entry is executable quote; swing levels are BID prices.
-    def calculate_risk(self,direction,entry,atr,structure,account_balance,spread=0):
-        vals=[entry,atr,account_balance,spread]
-        if not all(np.isfinite(x) for x in vals) or entry<=0 or atr<=0 or account_balance<=0 or spread<0:return None
-        risk_money=account_balance*self.config.risk_percent/100; dist=atr*self.config.atr_sl_multiplier
-        if direction=='BUY':
-            swing=structure.get('last_low'); stop=entry-dist
-            if swing is not None and np.isfinite(swing): stop=min(stop,float(swing))
-            # BUY entry is ASK, stop is BID; spread is already reflected in entry quote.
-            if stop>=entry:return None
-            target=entry+(entry-stop)*self.config.reward_ratio
-        elif direction=='SELL':
-            swing=structure.get('last_high'); stop=entry+dist
-            if swing is not None and np.isfinite(swing): stop=max(stop,float(swing)+spread)
-            if stop<=entry:return None
-            target=entry-(stop-entry)*self.config.reward_ratio
-        else:return None
-        sd=abs(entry-stop)
-        if sd<=0:return None
-        volume=risk_money/(sd*self.contract_size) if self.contract_size>0 else 0
-        return {'entry':float(entry),'stop_loss':float(stop),'take_profit':float(target),'risk_money':float(risk_money),'volume':float(volume),'risk_reward':self.config.reward_ratio}
 
-    # 10. Master signal engine
-    def generate_signal(self,df_1h,df_15m,df_5m,df_1m,account_balance,spread=0,trades_today=0,daily_loss_percent=0):
-        if trades_today>=self.config.max_daily_trades or daily_loss_percent>=2:return {'signal':'WAIT','reason':'Daily protection limit'}
-        try:
-            h=self.calculate_indicators(df_1h); m15=self.calculate_indicators(df_15m); m5=self.calculate_indicators(df_5m); m1=self.calculate_indicators(df_1m)
-            trend=self.detect_trend(h); structure=self.detect_market_structure(m15); sweep=self.detect_liquidity_sweep(m15); fvg=self.detect_fvg(m5); ob=self.detect_order_block(m5)
-            entry=self.detect_entry(trend,structure,sweep,fvg,ob,m1); direction=entry['direction']
-            if direction=='WAIT':return {'signal':'WAIT','score':entry['score'],'reason':'No sufficiently strong setup'}
-            bid=float(m1.close.iloc[-1]); atr=float(m1.ATR.iloc[-1]); quote=bid+spread if direction=='BUY' else bid
-            if not np.isfinite(atr) or atr<=0 or spread>atr*self.config.max_spread_atr:return {'signal':'WAIT','reason':'Invalid ATR or excessive spread'}
-            risk=self.calculate_risk(direction,quote,atr,structure,account_balance,spread)
-            if risk is None:return {'signal':'WAIT','reason':'Risk calculation failed'}
-            return {'signal':direction,'score':entry['score'],'confidence':entry['score'],'entry':risk['entry'],'stop_loss':risk['stop_loss'],'take_profit':risk['take_profit'],'volume':risk['volume'],'risk_money':risk['risk_money'],'risk_reward':risk['risk_reward'],'reasons':entry['reasons'],'trend_1h':trend['direction'],'structure_15m':structure['structure']}
-        except Exception as exc:return {'signal':'ERROR','reason':str(exc)}
+def analyze(snap, bid, ask):
+    spread = (ask - bid) / config.PIP
+    price = (bid + ask) / 2.0
 
-if __name__=='__main__': print('AymanTraderBTC loaded successfully.')
+    clean, T = _sanitize(snap)
+    if clean is None:
+        return _wait(["No base candles"], [], price, spread)
+    snap = clean
+
+    c5 = snap.get("5M") or []
+    c15 = snap.get("15M") or []
+    c1h = snap.get("1H") or []
+
+    if len(c5) < 100:
+        return _wait(["Not enough 5M candles (%d/100)" % len(c5)], [], price, spread)
+    if len(c15) < 100:
+        return _wait(["Not enough 15M candles (%d/100)" % len(c15)], [], price, spread)
+    if len(c1h) < 100:
+        return _wait(["Not enough 1H candles (%d/100)" % len(c1h)], [], price, spread)
+    if spread > config.MAX_SPREAD_PIPS:
+        return _wait(["Spread %.2f > %.2f %s" % (spread, config.MAX_SPREAD_PIPS, config.UNIT)], [], price, spread)
+
+    market = []
+    bull, bear = 0, 0
+    rb, rs = [], []
+
+    # ---- 1) H1 trend (0-2) ----
+    h1_trend, h1_info = detect_trend(c1h, EMA_FAST, EMA_SLOW, TREND_MIN_SEP_PCT)
+    market.append("H1: %s | %s" % (h1_trend, h1_info))
+    if h1_trend == "BULLISH":
+        bull += 2; rb.append("H1 trend BULLISH (%s)" % h1_info)
+    elif h1_trend == "BEARISH":
+        bear += 2; rs.append("H1 trend BEARISH (%s)" % h1_info)
+    else:
+        bull += 1; bear += 1  # neutral helps neither side fully
+
+    # ---- 2) M15 trend (0-2) ----
+    m15_trend, m15_info = detect_trend(c15, EMA_FAST, EMA_SLOW, TREND_MIN_SEP_PCT)
+    market.append("M15: %s | %s" % (m15_trend, m15_info))
+    if m15_trend == "BULLISH":
+        bull += 2; rb.append("M15 trend BULLISH")
+    elif m15_trend == "BEARISH":
+        bear += 2; rs.append("M15 trend BEARISH")
+    else:
+        bull += 1; bear += 1
+
+    # ---- 3) FVG on M15 (0 or 2) ----
+    fvg_b = detect_fvg(c15, "BUY", FVG_LOOKBACK)
+    fvg_s = detect_fvg(c15, "SELL", FVG_LOOKBACK)
+    if fvg_b:
+        bull += 2; rb.append("Bullish FVG %.2f-%.2f" % (fvg_b["low"], fvg_b["high"]))
+        market.append("FVG: BULLISH (%.2f-%.2f)" % (fvg_b["low"], fvg_b["high"]))
+    elif fvg_s:
+        bear += 2; rs.append("Bearish FVG %.2f-%.2f" % (fvg_s["low"], fvg_s["high"]))
+        market.append("FVG: BEARISH (%.2f-%.2f)" % (fvg_s["low"], fvg_s["high"]))
+    else:
+        market.append("FVG: NONE")
+
+    # ---- 4) Order Block on M15 (0 or 2) ----
+    ob_b = detect_order_block(c15, "BUY", OB_LOOKBACK)
+    ob_s = detect_order_block(c15, "SELL", OB_LOOKBACK)
+    # Choose the more recent of the two
+    if ob_b and (not ob_s or ob_b["index"] >= ob_s["index"]):
+        bull += 2; rb.append("Bullish OB @ %.2f" % ob_b["mid"])
+        market.append("OB: BULLISH @ %.2f" % ob_b["mid"])
+    elif ob_s:
+        bear += 2; rs.append("Bearish OB @ %.2f" % ob_s["mid"])
+        market.append("OB: BEARISH @ %.2f" % ob_s["mid"])
+    else:
+        market.append("OB: NONE")
+
+    # ---- 5) Liquidity sweep on M15 (0 or 2) ----
+    sw_b = detect_liquidity_sweep(c15, "BUY", SWEEP_LOOKBACK)
+    sw_s = detect_liquidity_sweep(c15, "SELL", SWEEP_LOOKBACK)
+    if sw_b and (not sw_s or sw_b["index"] >= sw_s["index"]):
+        bull += 2; rb.append("Liquidity swept below %.2f" % sw_b["level"])
+        market.append("Sweep: BULLISH @ %.2f" % sw_b["level"])
+    elif sw_s:
+        bear += 2; rs.append("Liquidity swept above %.2f" % sw_s["level"])
+        market.append("Sweep: BEARISH @ %.2f" % sw_s["level"])
+    else:
+        market.append("Sweep: NONE")
+
+    # ---- 6) M5 RSI momentum (0/1/2) ----
+    rsi_val = rsi([c["c"] for c in c5], RSI_PERIOD)
+    if rsi_val is None:
+        market.append("RSI: N/A")
+    else:
+        market.append("RSI(14) %.1f" % rsi_val)
+        if 52 < rsi_val < 72:
+            bull += 2; rb.append("RSI %.1f bullish momentum" % rsi_val)
+        elif 28 < rsi_val < 48:
+            bear += 2; rs.append("RSI %.1f bearish momentum" % rsi_val)
+        elif 48 <= rsi_val <= 52:
+            bull += 1; bear += 1
+            market.append("RSI neutral")
+
+    # ---- 7) ATR volatility filter (0 or 1) ----
+    atr_val = atr(c5, ATR_PERIOD)
+    if atr_val is None or atr_val <= 0:
+        return _wait(["ATR not ready"], market, price, spread, bull, bear)
+    # require ATR within a sane band relative to the last 100 candles avg
+    recent_ranges = [c["h"] - c["l"] for c in c5[-100:]]
+    avg_range = sum(recent_ranges) / len(recent_ranges) if recent_ranges else 0.0
+    vol_ok = avg_range > 0 and 0.5 * avg_range <= atr_val <= 2.5 * avg_range
+    market.append("ATR %.2f | avg100 %.2f | %s" % (atr_val, avg_range, "OK" if vol_ok else "OUT OF BAND"))
+    if vol_ok:
+        bull += 1; bear += 1
+
+    # ---- decide direction ----
+    if bull > bear:
+        direction = "BUY"
+        score = bull
+        reasons = rb
+    elif bear > bull:
+        direction = "SELL"
+        score = bear
+        reasons = rs
+    else:
+        return _wait(["Bull and bear tied (%d / %d)" % (bull, bear)],
+                     market, price, spread, bull, bear)
+
+    counter_trend = (direction == "BUY" and h1_trend == "BEARISH") or \
+                    (direction == "SELL" and h1_trend == "BULLISH")
+    required = config.MIN_SIGNAL_SCORE + (config.COUNTER_TREND_EXTRA_SCORE if counter_trend else 0)
+
+    if score < required:
+        return _wait(["Score %d < required %d%s" % (score, required, " (counter-trend)" if counter_trend else "")],
+                     market, price, spread, bull, bear, required)
+
+    # ---- SL / TP ----
+    d = 1 if direction == "BUY" else -1
+    entry = ask if d == 1 else bid
+
+    if d == 1:
+        recent_low = swing_low(c5, 20)
+        if recent_low is None:
+            recent_low = entry - config.MIN_SL_PIPS * config.PIP
+        sl = min(recent_low - atr_val * 0.2, entry - config.MIN_SL_PIPS * config.PIP)
+        risk = entry - sl
+        if risk > config.MAX_SL_PIPS * config.PIP:
+            risk = config.MAX_SL_PIPS * config.PIP
+            sl = entry - risk
+    else:
+        recent_high = swing_high(c5, 20)
+        if recent_high is None:
+            recent_high = entry + config.MIN_SL_PIPS * config.PIP
+        sl = max(recent_high + atr_val * 0.2, entry + config.MIN_SL_PIPS * config.PIP)
+        risk = sl - entry
+        if risk > config.MAX_SL_PIPS * config.PIP:
+            risk = config.MAX_SL_PIPS * config.PIP
+            sl = entry + risk
+
+    tp1 = entry + d * risk * TP1_R
+    tp2 = entry + d * risk * TP2_R
+    tp3 = entry + d * risk * TP3_R
+
+    reasons = list(reasons)
+    reasons.append("Score %d/%d (required %d%s)" % (score, 13, required,
+                    ", counter-trend" if counter_trend else ""))
+    reasons.append("SL = %.2f %s (risk %.2f %s), TP1=%.2f TP2=%.2f TP3=%.2f"
+                   % (risk, config.UNIT, risk, config.UNIT, tp1, tp2, tp3))
+
+    quality = "H1/M15 aligned" if (direction == "BUY" and h1_trend == "BULLISH") or \
+                                  (direction == "SELL" and h1_trend == "BEARISH") else "counter-trend"
+
+    r = lambda x: round(x, config.DIGITS)
+    return {
+        "signal": direction,
+        "price": price, "bid": bid, "ask": ask, "spread_pips": spread,
+        "entry": r(entry), "sl": r(sl),
+        "tp1": r(tp1), "tp2": r(tp2), "tp3": r(tp3),
+        "rr": TP1_R, "risk_pips": round(risk / config.PIP, 2),
+        "score": score,
+        "raw_bull_score": bull,
+        "raw_bear_score": bear,
+        "required_score": required,
+        "direction_chosen": direction,
+        "confidence": min(10, max(1, int(round(score * 10.0 / 13.0)))),
+        "quality": quality,
+        "setup": "Multi-engine %s (%s)" % (direction.lower(), quality),
+        "entry_type": "Market",
+        "reasons": reasons,
+        "market": market,
+        "parts": [],
+        "time": time.time(),
+    }
