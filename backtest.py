@@ -57,6 +57,8 @@ def save_csv(directory, tf, bars):
 
 def _parse_time(val):
     val = str(val).strip()
+    
+    # 1. Try numeric timestamp
     try:
         v = int(float(val))
         if v > 10000000000:
@@ -65,22 +67,16 @@ def _parse_time(val):
     except ValueError:
         pass
     
-    # Try ISO format first (handles 2025-12-06 13:00:00+00:00)
-    try:
-        dt = datetime.fromisoformat(val)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp())
-    except ValueError:
-        pass
-
+    # 2. Clean up string format (Remove +00:00, Z, and replace T with space)
+    val = re.sub(r'([+-]\d{2}:\d{2})$', '', val).strip()
+    val = val.replace('Z', '').replace('T', ' ').strip()
+    
+    # 3. Try standard formats
     formats = [
-        "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
-        "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y.%m.%d",
-        "%Y.%m.%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S.%f",
+        "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+        "%Y.%m.%d %H:%M:%S.%f", "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y.%m.%d",
         "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y",
-        "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y",
-        "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"
+        "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y"
     ]
     for fmt in formats:
         try:
