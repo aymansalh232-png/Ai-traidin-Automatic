@@ -33,7 +33,7 @@ def fmt_ts(t):
 
 
 # ======================================================================
-# CSV I/O — accepts multiple file naming conventions
+# CSV I/O — accepts multiple file naming conventions and column names
 # ======================================================================
 def get_candidates(tf):
     """Return possible CSV filenames for a given timeframe."""
@@ -54,6 +54,31 @@ def save_csv(directory, tf, bars):
             w.writerow([b["t"], "%.5f" % b["o"], "%.5f" % b["h"], "%.5f" % b["l"], "%.5f" % b["c"]])
 
 
+def _parse_time(val):
+    val = str(val).strip()
+    try:
+        v = int(val)
+        if v > 10000000000:  # if timestamp is in milliseconds
+            v //= 1000
+        return v
+    except ValueError:
+        pass
+    formats = [
+        "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+        "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y.%m.%d",
+        "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y",
+        "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y",
+        "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ"
+    ]
+    for fmt in formats:
+        try:
+            dt = datetime.strptime(val, fmt)
+            return int(dt.replace(tzinfo=timezone.utc).timestamp())
+        except ValueError:
+            pass
+    raise ValueError("Cannot parse time: %s" % val)
+
+
 def load_csv(directory, tf):
     path = None
     for c in get_candidates(tf):
@@ -64,10 +89,34 @@ def load_csv(directory, tf):
     if not path:
         return None
     bars = []
-    with open(path) as f:
-        for row in csv.DictReader(f):
-            bars.append({"t": int(row["t"]), "o": float(row["o"]), "h": float(row["h"]),
-                         "l": float(row["l"]), "c": float(row["c"])})
+    with open(path, encoding='utf-8-sig') as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            return None
+        
+        # Normalize headers (e.g. 'Open' -> 'open')
+        reader.fieldnames = [str(x).strip().lower() for x in reader.fieldnames]
+        
+        t_key = next((k for k in ['t', 'time', 'timestamp', 'date', 'datetime'] if k in reader.fieldnames), None)
+        o_key = next((k for k in ['o', 'open'] if k in reader.fieldnames), None)
+        h_key = next((k for k in ['h', 'high'] if k in reader.fieldnames), None)
+        l_key = next((k for k in ['l', 'low'] if k in reader.fieldnames), None)
+        c_key = next((k for k in ['c', 'close'] if k in reader.fieldnames), None)
+        
+        if not all([t_key, o_key, h_key, l_key, c_key]):
+            raise ValueError("CSV %s missing required columns. Found headers: %s" % (path, reader.fieldnames))
+            
+        for row in reader:
+            try:
+                bars.append({
+                    "t": _parse_time(row[t_key]),
+                    "o": float(row[o_key]),
+                    "h": float(row[h_key]),
+                    "l": float(row[l_key]),
+                    "c": float(row[c_key])
+                })
+            except Exception:
+                continue  # Skip malformed rows
     bars.sort(key=lambda b: b["t"])
     return bars
 
@@ -282,7 +331,7 @@ def load_strategy(spec):
         setattr(mod, k, type(cur)(float(v)) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else v)
         applied.append("%s=%s" % (k, getattr(mod, k)))
     return name, mod, applied
- 
+    
 # ======================================================================
 # Simulation
 # ======================================================================
