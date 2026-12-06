@@ -1,6 +1,6 @@
 """
 Backtest for AYMAN TRADER.
-Downloads data directly from cTrader Open API.
+Loads OHLC from CSV (bt_data/).
 """
 import argparse
 import bisect
@@ -33,196 +33,142 @@ def fmt_ts(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
+# ======================================================================
+# CSV I/O — accepts multiple file naming conventions and column names
+# ======================================================================
+def get_candidates(tf):
+    """Return possible CSV filenames for a given timeframe."""
+    if tf == "1H":
+        return ["1H.csv", "H1.csv", "BITCOIN_H1.csv", "BITCOIN_1H.csv"]
+    if tf == "1M":
+        return ["1M.csv", "M1.csv", "BITCOIN_M1.csv", "BITCOIN_1M.csv"]
+    m = tf.replace("M", "")
+    return ["%s.csv" % tf, "M%s.csv" % m, "BITCOIN_M%s.csv" % m, "BITCOIN_%s.csv" % tf]
+
+
+def save_csv(directory, tf, bars):
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "%s.csv" % tf), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["t", "o", "h", "l", "c"])
+        for b in bars:
+            w.writerow([b["t"], "%.5f" % b["o"], "%.5f" % b["h"], "%.5f" % b["l"], "%.5f" % b["c"]])
+
+
+def _parse_time(val):
+    val = str(val).strip()
+    try:
+        v = int(float(val))
+        if v > 10000000000:
+            v //= 1000
+        return v
+    except ValueError:
+        pass
+    
+    formats = [
+        "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+        "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y.%m.%d",
+        "%Y.%m.%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S.%f",
+        "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y",
+        "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y",
+        "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"
+    ]
+    for fmt in formats:
+        try:
+            dt = datetime.strptime(val, fmt)
+            return int(dt.replace(tzinfo=timezone.utc).timestamp())
+        except ValueError:
+            pass
+            
+    raise ValueError("Cannot parse time: %s" % val)
+
+
+def load_csv(directory, tf):
+    path = None
+    for c in get_candidates(tf):
+        p = os.path.join(directory, c)
+        if os.path.exists(p):
+            path = p
+            break
+    if not path:
+        return None
+
+    with open(path, 'r', encoding='utf-8-sig') as f:
+        sample = f.read(4096)
+        if not sample.strip():
+            print("ERROR: %s is empty." % path)
+            return None
+        
+        delimiter = ','
+        if ';' in sample and sample.count(';') > sample.count(','):
+            delimiter = ';'
+        elif '\t' in sample:
+            delimiter = '\t'
+
+    bars = []
+    with open(path, encoding='utf-8-sig') as f:
+        reader = csv.DictReader(f, delimiter=delimiter)
+        if not reader.fieldnames:
+            print("ERROR: No headers found in %s." % path)
+            return None
+        
+        print("Reading %s... Headers found: %s" % (path, reader.fieldnames))
+        
+        reader.fieldnames = [str(x).strip().lower().replace('<', '').replace('>', '') for x in reader.fieldnames]
+        
+        date_key = next((k for k in ['date'] if k in reader.fieldnames), None)
+        time_key = next((k for k in ['time'] if k in reader.fieldnames), None)
+        combined_dt = bool(date_key and time_key)
+
+        if combined_dt:
+            t_key = None
+        else:
+            t_key = next((k for k in ['t', 'time', 'timestamp', 'date', 'datetime'] if k in reader.fieldnames), None)
+
+        o_key = next((k for k in ['o', 'open'] if k in reader.fieldnames), None)
+        h_key = next((k for k in ['h', 'high'] if k in reader.fieldnames), None)
+        l_key = next((k for k in ['l', 'low'] if k in reader.fieldnames), None)
+        c_key = next((k for k in ['c', 'close'] if k in reader.fieldnames), None)
+
+        if not all([o_key, h_key, l_key, c_key]) or (not combined_dt and not t_key):
+            raise ValueError("CSV %s missing required columns. Found headers: %s" % (path, reader.fieldnames))
+
+        first_error = None
+        for row_idx, row in enumerate(reader):
+            try:
+                o_str = str(row[o_key]).replace(',', '').strip()
+                h_str = str(row[h_key]).replace(',', '').strip()
+                l_str = str(row[l_key]).replace(',', '').strip()
+                c_str = str(row[c_key]).replace(',', '').strip()
+
+                if combined_dt:
+                    dt_str = str(row[date_key]).strip() + " " + str(row[time_key]).strip()
+                    t_parsed = _parse_time(dt_str)
+                else:
+                    t_parsed = _parse_time(row[t_key])
+
+                bars.append({
+                    "t": t_parsed,
+                    "o": float(o_str),
+                    "h": float(h_str),
+                    "l": float(l_str),
+                    "c": float(c_str)
+                })
+            except Exception as e:
+                if first_error is None:
+                    first_error = (row_idx, str(e), row)
+                continue
+                
+    if not bars and first_error is not None:
+        print("ERROR parsing %s: row %d failed. Error: %s. Row data: %s" % (path, first_error[0], first_error[1], first_error[2]))
+        
+    bars.sort(key=lambda b: b["t"])
+    return bars
+
+
 def target_bars(tf, days):
     factor = 1.0 if config.MARKET_24_7 else 5.0 / 7.0
     return int(days * BARS_PER_DAY[tf] * factor)
-
-
-# ======================================================================
-# Download (cTrader Demo)
-# ======================================================================
-def download(tfs, targets):
-    from twisted.internet import reactor
-    from ctrader_open_api import Client, EndPoints, Protobuf, TcpProtocol
-    from ctrader_open_api.messages.OpenApiMessages_pb2 import (
-        ProtoOAAccountAuthReq, ProtoOAApplicationAuthReq, ProtoOAGetAccountListByAccessTokenReq,
-        ProtoOAGetTrendbarsReq, ProtoOASymbolsListReq,
-    )
-
-    cid = os.environ.get("CTRADER_CLIENT_ID", "").strip()
-    secret = os.environ.get("CTRADER_CLIENT_SECRET", "").strip()
-    token = os.environ.get("CTRADER_ACCESS_TOKEN", "").strip()
-    if not (cid and secret and token):
-        raise RuntimeError("cTrader secrets are missing in GitHub Actions (CTRADER_CLIENT_ID / SECRET / ACCESS_TOKEN). Please add them to your repository secrets.")
-
-    COUNT = 3000
-    store = {tf: {} for tf in tfs}
-    st = {"err": None, "account": None, "symbol": None, "to": 0, "empty": 0, "done": False}
-    client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
-
-    def stop():
-        if st["done"]:
-            return
-        st["done"] = True
-        try:
-            client.stopService()
-        except Exception:
-            pass
-        if reactor.running:
-            reactor.stop()
-
-    def fail(msg):
-        log("DOWNLOAD ERROR: %s" % msg)
-        st["err"] = msg
-        stop()
-
-    def send(req, ok, what):
-        def on_resp(resp):
-            try:
-                m = Protobuf.extract(resp)
-            except Exception as e:
-                return fail("%s: cannot read response (%s)" % (what, e))
-            name = type(m).__name__
-            if "Error" in name:
-                return fail("%s: %s %s %s" % (what, name, getattr(m, "errorCode", "?"),
-                                             getattr(m, "description", "")))
-            try:
-                ok(m)
-            except Exception as e:
-                fail("%s: %s: %s" % (what, type(e).__name__, e))
-
-        def on_fail(f):
-            fail("%s: %s" % (what, f.getErrorMessage()))
-
-        try:
-            d = client.send(req)
-            d.addTimeout(40, reactor)
-            d.addCallbacks(on_resp, on_fail)
-        except Exception as e:
-            fail("%s: send failed %s" % (what, e))
-
-    def convert(m):
-        s = config.PRICE_SCALE
-        out = []
-        for tb in m.trendbar:
-            low = tb.low
-            out.append({
-                "t": tb.utcTimestampInMinutes * 60,
-                "o": (low + getattr(tb, "deltaOpen", 0)) / s,
-                "h": (low + getattr(tb, "deltaHigh", 0)) / s,
-                "l": low / s,
-                "c": (low + getattr(tb, "deltaClose", 0)) / s,
-            })
-        return out
-
-    def next_tf(idx):
-        if idx >= len(tfs):
-            return stop()
-        st["to"] = int(time.time() * 1000)
-        st["empty"] = 0
-        fetch(idx)
-
-    def fetch(idx):
-        tf = tfs[idx]
-        span = int(COUNT * TF_SEC[tf] * 1.7 * 1000)
-        to_ms = st["to"]
-        from_ms = max(1, to_ms - span)
-        req = ProtoOAGetTrendbarsReq()
-        req.ctidTraderAccountId = st["account"]
-        req.symbolId = st["symbol"]
-        req.period = config.TF_PERIOD[tf]
-        req.fromTimestamp = from_ms
-        req.toTimestamp = to_ms
-        try:
-            req.count = COUNT
-        except Exception:
-            pass
-
-        def ok(m):
-            bars = convert(m)
-            new = 0
-            for b in bars:
-                if b["t"] not in store[tf]:
-                    store[tf][b["t"]] = b
-                    new += 1
-            have = len(store[tf])
-            log("%s: +%d new bars (total %d / target %d)" % (tf, new, have, targets[tf]))
-            if bars:
-                earliest = min(b["t"] for b in bars)
-                st["to"] = earliest * 1000 - 1
-                st["empty"] = 0
-            else:
-                st["empty"] += 1
-                st["to"] = from_ms - 1
-            if have >= targets[tf] or st["empty"] >= 3 or (bars and new == 0):
-                return next_tf(idx + 1)
-            reactor.callLater(0.4, fetch, idx)
-
-        send(req, ok, "%s history" % tf)
-
-    def on_symbols(m):
-        found = None
-        for s in m.symbol:
-            if s.symbolName.upper().replace("/", "") == config.SYMBOL_NAME:
-                found = s.symbolId
-                break
-        st["symbol"] = found if found is not None else config.SYMBOL_ID_FALLBACK
-        log("SYMBOL ID: %s" % st["symbol"])
-        next_tf(0)
-
-    def on_acc_auth(m):
-        log("ACCOUNT AUTHORIZED")
-        req = ProtoOASymbolsListReq()
-        req.ctidTraderAccountId = st["account"]
-        send(req, on_symbols, "symbols")
-
-    def on_accounts(m):
-        demo = [a for a in m.ctidTraderAccount if not a.isLive]
-        if not demo:
-            return fail("no DEMO account for this token")
-        st["account"] = demo[0].ctidTraderAccountId
-        req = ProtoOAAccountAuthReq()
-        req.ctidTraderAccountId = st["account"]
-        req.accessToken = token
-        send(req, on_acc_auth, "account auth")
-
-    def on_app_auth(m):
-        log("APPLICATION AUTHORIZED")
-        req = ProtoOAGetAccountListByAccessTokenReq()
-        req.accessToken = token
-        send(req, on_accounts, "account list")
-
-    def on_connected(c):
-        log("CONNECTED")
-        req = ProtoOAApplicationAuthReq()
-        req.clientId = cid
-        req.clientSecret = secret
-        send(req, on_app_auth, "application auth")
-
-    client.setConnectedCallback(on_connected)
-    client.setDisconnectedCallback(lambda c, r: None)
-    client.setMessageReceivedCallback(lambda c, m: None)
-
-    log("CONNECTING TO CTRADER DEMO...")
-    reactor.callLater(60 + 40 * len(tfs) * 12, lambda: fail("overall download timeout"))
-    client.startService()
-    reactor.run()
-
-    if st["err"]:
-        raise RuntimeError(st["err"])
-
-    now = time.time()
-    out = {}
-    for tf in tfs:
-        bars = sorted(store[tf].values(), key=lambda b: b["t"])
-        bars = [b for b in bars if b["t"] + TF_SEC[tf] <= now]
-        out[tf] = bars[-targets[tf]:]
-        if out[tf]:
-            log("%s READY: %d candles (%s -> %s)"
-                % (tf, len(out[tf]), fmt_ts(out[tf][0]["t"]), fmt_ts(out[tf][-1]["t"])))
-        else:
-            log("%s: NO CANDLES" % tf)
-    return out
 
 
 # ======================================================================
@@ -517,6 +463,9 @@ def main():
                     help="risk per trade as %% of capital (equity curve)")
     ap.add_argument("--commission", type=float, default=0.0,
                     help="round-trip commission in USD per trade")
+    ap.add_argument("--csv-dir", default="",
+                    help="load candles from this folder instead of downloading")
+    ap.add_argument("--data-dir", default="bt_data")
     ap.add_argument("--out", "--output", default="bt_out", dest="out")
     args = ap.parse_args()
 
@@ -537,10 +486,37 @@ def main():
     days = {"1H": args.days_1h, "15M": args.days_15m, "5M": args.days_5m, "1M": args.days_1m}
     targets = {tf: target_bars(tf, days[tf]) for tf in needed}
     log("Timeframes: %s" % ", ".join("%s (%d bars)" % (tf, targets[tf]) for tf in needed))
-    log("")
 
-    # Download data directly from cTrader
-    data = download(needed, targets)
+    # ---- Auto-detect CSV data in bt_data/ ----
+    if not args.csv_dir:
+        possible_dirs = [args.data_dir, "data", "."]
+        for d in possible_dirs:
+            if not os.path.isdir(d):
+                continue
+            log("Looking inside folder '%s'... found files: %s" % (d, os.listdir(d)))
+            missing = []
+            for tf in needed:
+                found = any(os.path.exists(os.path.join(d, c)) for c in get_candidates(tf))
+                if not found:
+                    missing.append(tf)
+            if not missing:
+                log("--> Using existing CSV data from %s/" % d)
+                args.csv_dir = d
+                break
+            else:
+                log("--> WARNING: %s/ exists but missing: %s" % (d, ", ".join(missing)))
+
+    data = {}
+    if args.csv_dir:
+        for tf in needed:
+            bars = load_csv(args.csv_dir, tf)
+            if not bars:
+                raise SystemExit("Failed to load or parse %s from %s" % (tf, args.csv_dir))
+            data[tf] = bars[-targets[tf]:]
+            log("%s loaded: %d candles (%s -> %s)" % (tf, len(data[tf]),
+                fmt_ts(data[tf][0]["t"]), fmt_ts(data[tf][-1]["t"])))
+    else:
+        raise SystemExit("No CSV data found in bt_data or data folders, and download is disabled to save time.")
 
     os.makedirs(args.out, exist_ok=True)
     summary = []
