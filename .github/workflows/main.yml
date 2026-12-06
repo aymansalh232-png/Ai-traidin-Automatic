@@ -2,35 +2,6 @@ name: AymanTrader Backtest
 
 on:
   workflow_dispatch:
-    inputs:
-      strategies:
-        description: 'Strategy (e.g. strategy or strategy:MIN_SIGNAL_SCORE=6)'
-        required: false
-        default: 'strategy'
-      days_5m:
-        description: 'Days of 5M candles'
-        required: false
-        default: '365'
-      days_15m:
-        description: 'Days of 15M candles'
-        required: false
-        default: '365'
-      days_1h:
-        description: 'Days of 1H candles'
-        required: false
-        default: '365'
-      spread:
-        description: 'Spread in USD (0 for frictionless)'
-        required: false
-        default: '15'
-      slip:
-        description: 'Slippage in USD'
-        required: false
-        default: '2'
-      diagnose:
-        description: 'Run diagnose.py before the backtest'
-        required: false
-        default: 'false'
 
 jobs:
   backtest:
@@ -48,15 +19,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Diagnose strategy (optional)
-        if: ${{ github.event.inputs.diagnose == 'true' }}
-        env:
-          CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID }}
-          CTRADER_CLIENT_SECRET: ${{ secrets.CTRADER_CLIENT_SECRET }}
-          CTRADER_ACCESS_TOKEN: ${{ secrets.CTRADER_ACCESS_TOKEN }}
-        run: |
-          python diagnose.py --csv-dir bt_data --strategy "${{ github.event.inputs.strategies || 'strategy' }}" --samples 30
-
       - name: Run backtest
         env:
           CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID }}
@@ -64,18 +26,9 @@ jobs:
           CTRADER_ACCESS_TOKEN: ${{ secrets.CTRADER_ACCESS_TOKEN }}
         run: |
           python backtest.py \
-            --strategies "${{ github.event.inputs.strategies || 'strategy' }}" \
-            --days-5m "${{ github.event.inputs.days_5m || '365' }}" \
-            --days-15m "${{ github.event.inputs.days_15m || '365' }}" \
-            --days-1h "${{ github.event.inputs.days_1h || '365' }}" \
-            --spread "${{ github.event.inputs.spread || '15' }}" \
-            --slip "${{ github.event.inputs.slip || '2' }}"
-
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: backtest-results
-          path: |
-            bt_out/
-            bt_data/
+            --capital 1000 \
+            --risk-percent 0.5 \
+            --slippage 0 \
+            --commission 0 \
+            --output backtest_results \
+            --strategies strategy
