@@ -57,7 +57,7 @@ MAX_RUNTIME_SECONDS = 340 * 60
 # ------------------------------------------------------------------
 MAX_SPREAD_PIPS = 50.0
 GOOD_SPREAD_PIPS = 15.0
-MIN_SIGNAL_SCORE = 7
+MIN_SIGNAL_SCORE = 8
 COUNTER_TREND_EXTRA_SCORE = 2
 MIN_SL_PIPS = 150.0
 MAX_SL_PIPS = 800.0
