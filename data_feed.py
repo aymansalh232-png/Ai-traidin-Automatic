@@ -38,6 +38,11 @@ class CTraderFeed:
         
         self.balance = 0.0
         self.open_positions = 0
+        
+        # إعدادات اللوت الافتراضية (سيتم تحديثها من الوسيط)
+        self.min_volume = 1
+        self.step_volume = 1
+        self.max_volume = 10000
 
         self.setup_done = False
         self.setup_started = time.time()
@@ -179,7 +184,6 @@ class CTraderFeed:
         gen = self.gen
         log("ACCOUNT AUTHORIZED")
         
-        # طلب رصيد الحساب والصفقات المفتوحة
         req_trader = ProtoOATraderReq()
         req_trader.ctidTraderAccountId = self.account_id
         self._send(gen, req_trader, "trader info", self._on_trader_info)
@@ -218,10 +222,21 @@ class CTraderFeed:
                     found = s.symbolId
                     log("FUZZY MATCH FOUND: %s" % s.symbolName)
                     break
+        
         if not found:
             self.on_fatal("Symbol XAUUSD not found")
             return
+            
         self.symbol_id = found
+        
+        # استخراج إعدادات اللوت الخاصة بالرمز
+        for s in message.symbol:
+            if s.symbolId == self.symbol_id:
+                self.min_volume = s.minVolume
+                self.step_volume = s.stepVolume
+                self.max_volume = s.maxVolume
+                log("SYMBOL SPECS: minVol=%d, stepVol=%d, maxVol=%d" % (self.min_volume, self.step_volume, self.max_volume))
+                break
 
     def _start_history(self):
         log("REQUESTING HISTORICAL DATA...")
@@ -293,8 +308,7 @@ class CTraderFeed:
         except Exception: return
         name = type(msg).__name__
         if name == "ProtoOASpotEvent": self._on_spot(msg)
-        elif name == "ProtoOAExecutionEvent":
-            self._on_execution(msg)
+        elif name == "ProtoOAExecutionEvent": self._on_execution(msg)
         elif name in ("ProtoOAAccountDisconnectEvent", "ProtoOAClientDisconnectEvent"):
             self._force_reconnect(name)
 
@@ -315,19 +329,15 @@ class CTraderFeed:
             self.on_ready()
         self.on_tick(self.bid, self.ask, now)
 
-    # ==================================================================
-    # دالة تنفيذ الصفقات (Auto Trading)
-    # ==================================================================
     def _on_execution(self, msg):
         if msg.executionType == 2: # ORDER_FILLED
             self.open_positions += 1
-            log(">>> TRADE OPENED: %s %.2f lots @ %.2f" % (
-                msg.order.tradeData.tradeSide, msg.order.volume / 100.0, msg.order.executionPrice))
+            log(">>> TRADE OPENED: volume=%s @ %.2f" % (msg.order.volume, msg.order.executionPrice))
         elif msg.executionType == 3: # ORDER_REJECTED
             log(">>> TRADE REJECTED: %s" % msg.errorCode)
         elif msg.executionType == 5: # POSITION_CLOSED
             self.open_positions = max(0, self.open_positions - 1)
-            log(">>> TRADE CLOSED: PnL = %s" % msg.position.closeDetail.closedVolume)
+            log(">>> TRADE CLOSED")
 
     def send_market_order(self, signal_data):
         if self.open_positions >= config.MAX_OPEN_POSITIONS:
@@ -338,22 +348,24 @@ class CTraderFeed:
             log("Trade blocked: Balance not loaded yet")
             return
 
-        # حساب حجم العقد (Volume)
-        # المخاطرة = رصيد الحساب * النسبة المئوية
         risk_usd = self.balance * (config.RISK_PERCENT / 100.0)
         sl_dist = abs(signal_data["entry"] - signal_data["sl"])
         if sl_dist <= 0: return
 
-        # في cTrader، 1 لوت من الذهب = 100 أونصة. 
-        # قيمة النقطة = 1 دولار لكل 0.01 لوت.
-        # لحساب اللوت: (المخاطرة بالدولار / مسافة الوقف) = اللوت المطلوب (بالأونصة)
-        # ثم نقسم على 100 لنحصل على اللوت القياسي، ونضربه في 100 لنحصل على حجم cTrader (volume)
-        lots = risk_usd / sl_dist / 100.0
-        volume = int(lots * 100) # cTrader يستخدم 100 = 1.00 لوت، 1 = 0.01 لوت
-        
-        # حد أدنى وأقصى للوت لتجنب الأخطاء
-        if volume < 1: volume = 1 # 0.01 لوت كحد أدنى
-        if volume > 100: volume = 100 # 1.00 لوت كحد أقصى
+        # حساب الحجم: 1 لوت من الذهب يتحرك 100$ لكل 1$ حركة
+        lots = risk_usd / (sl_dist * 100.0)
+        volume = int(lots * 100) # تحويل اللوت إلى الحجم الذي يفهمه cTrader
+
+        # ضبط الحجم ليتوافق مع شروط الوسيط
+        if volume < self.min_volume:
+            log("WARNING: Calculated volume %d is below broker minimum %d. Using minimum." % (volume, self.min_volume))
+            volume = self.min_volume
+            
+        if self.step_volume > 1:
+            volume = (volume // self.step_volume) * self.step_volume
+            
+        if volume > self.max_volume:
+            volume = self.max_volume
 
         log("CALCULATED VOLUME: %d (%.2f lots) for risk $%.2f" % (volume, volume/100.0, risk_usd))
 
@@ -364,7 +376,6 @@ class CTraderFeed:
         req.tradeSide = ProtoOATradeSide.BUY if signal_data["signal"] == "BUY" else ProtoOATradeSide.SELL
         req.volume = volume
         
-        # وضع الوقف والهدف
         req.stopLoss = signal_data["sl"]
         req.takeProfit = signal_data["tp1"]
         
