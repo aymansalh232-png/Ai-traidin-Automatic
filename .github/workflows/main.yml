@@ -3,10 +3,8 @@ name: AymanTrader Gold AutoTrader
 on:
   workflow_dispatch:
   schedule:
-    # يعمل تلقائياً كل 5 ساعات (لأن البوت يعمل لمدة 5 ساعات و40 دقيقة ثم يتوقف، فنعيد تشغيله)
     - cron: '0 */5 * * *'
 
-# ميزة أمان: تمنع تشغيل نسختين من البوت في نفس الوقت
 concurrency:
   group: gold-autotrader
   cancel-in-progress: false
@@ -15,25 +13,20 @@ jobs:
   trade:
     runs-on: ubuntu-latest
     timeout-minutes: 350
-    
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
+          cache: 'pip'
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
       - name: Run AutoTrader
         env:
           CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID }}
           CTRADER_CLIENT_SECRET: ${{ secrets.CTRADER_CLIENT_SECRET }}
           CTRADER_ACCESS_TOKEN: ${{ secrets.CTRADER_ACCESS_TOKEN }}
-        run: |
-          python main.py
+          TRADING_ENABLED: "true"
+        run: python main.py
