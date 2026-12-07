@@ -61,11 +61,8 @@ MIN_FIRST_TARGET_R = 1.5
 EQUAL_LEVEL_TOL_PIPS = 0.10
 
 # ------------------------------------------------------------------
-# Telegram
+# Auto-Trading Settings (تنفيذ الصفقات)
 # ------------------------------------------------------------------
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-SIGNAL_TTL_MINUTES = 90
-UPDATE_SL_PIPS = 5.0
-UPDATE_TP_PIPS = 5.0
-UPDATE_ENTRY_PIPS = 5.0
+AUTO_TRADE = True               # تفعيل التداول الآلي (اجعله False إذا أردت إيقافه)
+RISK_PERCENT = 1.0              # نسبة المخاطرة من رصيد الحساب في كل صفقة (1%)
+MAX_OPEN_POSITIONS = 1          # الحد الأقصى للصفقات المفتوحة في نفس الوقت
