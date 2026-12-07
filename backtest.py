@@ -1,6 +1,5 @@
 """
 Backtest for AYMAN TRADER (Gold).
-Downloads data directly from cTrader and saves as CSV.
 """
 import argparse
 import bisect
@@ -154,12 +153,29 @@ def download(tfs, targets):
 
     def on_symbols(m):
         found = None
+        wanted = config.SYMBOL_NAME.upper().replace("/", "")
+        candidates = []
         for s in m.symbol:
-            if s.symbolName.upper().replace("/", "") == config.SYMBOL_NAME:
+            norm = s.symbolName.upper().replace("/", "")
+            if norm == wanted:
                 found = s.symbolId
+                log("EXACT SYMBOL MATCH: %s" % s.symbolName)
                 break
-        st["symbol"] = found if found is not None else config.SYMBOL_ID_FALLBACK
-        log("SYMBOL ID: %s" % st["symbol"])
+            if "XAU" in norm or "GOLD" in norm:
+                candidates.append((s.symbolName, s.symbolId))
+        
+        if not found:
+            if candidates:
+                found = candidates[0][1]
+                log("FUZZY MATCH FOUND: %s" % candidates[0][0])
+            else:
+                log("WARNING: Gold symbol not found. Listing similar candidates:")
+                for s in m.symbol:
+                    if "XAU" in s.symbolName.upper() or "GOLD" in s.symbolName.upper():
+                        log(" - %s" % s.symbolName)
+                return fail("Gold symbol not found. Please set SYMBOL_NAME in config.py to the exact name.")
+        
+        st["symbol"] = found
         next_tf(0)
 
     def on_acc_auth(m):
