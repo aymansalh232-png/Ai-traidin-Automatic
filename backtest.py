@@ -445,9 +445,23 @@ def main():
         trades, base, reasons, diag = simulate(mod, data, args.spread, args.slip, args.capital, args.risk_percent)
 
         full = stats(trades, base, args.risk_percent)
-        if full["n"] == 0:
-            log("  no trades")
-            continue
+
+log("\nDIAGNOSTICS:")
+log("  evaluations    : %d" % diag["evaluations"])
+log("  signals        : %d" % diag["signals"])
+log("  entered        : %d" % diag["entered"])
+log("  skipped (vol)  : %d" % diag["skipped_vol"])
+
+if reasons:
+    log("\nWHY NO TRADE (top 5):")
+    for text, cnt in reasons.most_common(5):
+        log("  %5.1f%%  %s" % (cnt / max(1, diag["evaluations"]) * 100, text))
+
+if full["n"] == 0:
+    log("  no trades")
+    continue
+    
+log("\nALL TRADES:")
             
         log("ALL TRADES:")
         log("  trades: %d (%.1f per month) | win rate: %.1f%%" % (full["n"], full["per_month"], full["win_rate"]))
