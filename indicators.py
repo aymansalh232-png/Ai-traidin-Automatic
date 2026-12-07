@@ -1,4 +1,4 @@
-"""Pure indicator and pattern functions. No I/O, no lookahead."""
+"""Pure indicator functions. Simple existence-based FVG/OB."""
 
 def ema(values, period):
     if len(values) < period: return None
@@ -24,10 +24,8 @@ def rsi(closes, period=14):
     gains, losses = [], []
     for i in range(1, len(closes)):
         d = closes[i] - closes[i - 1]
-        if d > 0:
-            gains.append(d); losses.append(0.0)
-        else:
-            gains.append(0.0); losses.append(-d)
+        if d > 0: gains.append(d); losses.append(0.0)
+        else: gains.append(0.0); losses.append(-d)
     ag = sum(gains[:period]) / period
     al = sum(losses[:period]) / period
     for i in range(period, len(gains)):
@@ -47,8 +45,7 @@ def swing_high(cands, lookback):
 def detect_trend(cands, ema_fast=20, ema_slow=50, min_sep_pct=0.05):
     closes = [c["c"] for c in cands]
     if len(closes) < ema_slow + 2: return "NEUTRAL", "not enough candles"
-    fast = ema(closes, ema_fast)
-    slow = ema(closes, ema_slow)
+    fast = ema(closes, ema_fast); slow = ema(closes, ema_slow)
     if fast is None or slow is None or slow == 0: return "NEUTRAL", "EMAs not ready"
     sep = (fast - slow) / slow * 100.0
     if fast > slow and sep >= min_sep_pct: return "BULLISH", "EMA%d>%d (+%.3f%%)" % (ema_fast, ema_slow, sep)
@@ -56,30 +53,20 @@ def detect_trend(cands, ema_fast=20, ema_slow=50, min_sep_pct=0.05):
     return "NEUTRAL", "EMAs flat (%.3f%%)" % sep
 
 def detect_fvg(cands, direction, lookback=40, max_bars_old=None):
+    """Simple existence-based FVG (ignores max_bars_old)."""
     n = len(cands)
     if n < 3: return None
     start = max(2, n - lookback)
-    candidates = []
     for i in range(n - 1, start - 1, -1):
         a, b = cands[i - 2], cands[i]
         if direction == "BUY" and b["l"] > a["h"]:
-            low, high = a["h"], b["l"]
-            mitigated = any(cands[j]["c"] < low for j in range(i + 1, n))
-            if not mitigated:
-                candidates.append({"low": low, "high": high, "index": i, "gap": high - low, "bars_old": n - 1 - i})
-        elif direction == "SELL" and b["h"] < a["l"]:
-            low, high = b["h"], a["l"]
-            mitigated = any(cands[j]["c"] > high for j in range(i + 1, n))
-            if not mitigated:
-                candidates.append({"low": low, "high": high, "index": i, "gap": high - low, "bars_old": n - 1 - i})
-    if not candidates: return None
-    candidates.sort(key=lambda x: x["index"], reverse=True)
-    best = candidates[0]
-    if max_bars_old is not None and best["bars_old"] > max_bars_old:
-        return None
-    return best
+            return {"low": a["h"], "high": b["l"], "index": i, "gap": b["l"] - a["h"]}
+        if direction == "SELL" and b["h"] < a["l"]:
+            return {"low": b["h"], "high": a["l"], "index": i, "gap": a["l"] - b["h"]}
+    return None
 
 def detect_order_block(cands, direction, lookback=40, move_mult=1.5, max_bars_old=None):
+    """Simple existence-based OB (ignores max_bars_old)."""
     n = len(cands)
     if n < 20: return None
     start = max(20, n - lookback)
@@ -87,34 +74,21 @@ def detect_order_block(cands, direction, lookback=40, move_mult=1.5, max_bars_ol
     avg_range = sum(ranges) / len(ranges) if ranges else 0.0
     if avg_range <= 0: return None
     strong = avg_range * move_mult
-    candidates = []
     for i in range(n - 1, start - 1, -1):
         c = cands[i]
         body = c["c"] - c["o"]
         if direction == "BUY" and body > strong:
             for j in range(i - 1, max(start - 1, i - 6), -1):
                 if cands[j]["c"] < cands[j]["o"]:
-                    low, high = cands[j]["l"], cands[j]["h"]
-                    mitigated = any(cands[k]["c"] < low for k in range(i + 1, n))
-                    if not mitigated:
-                        candidates.append({"mid": (high + low) / 2.0, "high": high, "low": low, "index": j, "bars_old": n - 1 - j})
-                    break
+                    return {"mid": (cands[j]["h"] + cands[j]["l"]) / 2.0, "high": cands[j]["h"], "low": cands[j]["l"], "index": j}
         if direction == "SELL" and -body > strong:
             for j in range(i - 1, max(start - 1, i - 6), -1):
                 if cands[j]["c"] > cands[j]["o"]:
-                    low, high = cands[j]["l"], cands[j]["h"]
-                    mitigated = any(cands[k]["c"] > high for k in range(i + 1, n))
-                    if not mitigated:
-                        candidates.append({"mid": (high + low) / 2.0, "high": high, "low": low, "index": j, "bars_old": n - 1 - j})
-                    break
-    if not candidates: return None
-    candidates.sort(key=lambda x: x["index"], reverse=True)
-    best = candidates[0]
-    if max_bars_old is not None and best["bars_old"] > max_bars_old:
-        return None
-    return best
+                    return {"mid": (cands[j]["h"] + cands[j]["l"]) / 2.0, "high": cands[j]["h"], "low": cands[j]["l"], "index": j}
+    return None
 
-def detect_liquidity_sweep(cands, direction, lookback=40, max_bars_old=5):
+def detect_liquidity_sweep(cands, direction, lookback=40, max_bars_old=None):
+    """Simple existence-based sweep (ignores max_bars_old)."""
     n = len(cands)
     if n < lookback + 5: return None
     window = cands[-lookback:]
@@ -123,25 +97,14 @@ def detect_liquidity_sweep(cands, direction, lookback=40, max_bars_old=5):
         prior = [c["l"] for c in window[:mid]]
         if not prior: return None
         level = min(prior)
-        candidates = []
         for j in range(mid, len(window)):
             if window[j]["l"] < level and window[j]["c"] > level:
-                bars_old = len(window) - 1 - j
-                if bars_old <= max_bars_old:
-                    candidates.append({"level": level, "index": n - lookback + j, "bars_old": bars_old})
-        if not candidates: return None
-        candidates.sort(key=lambda x: x["index"], reverse=True)
-        return candidates[0]
+                return {"level": level, "index": n - lookback + j}
     else:
         prior = [c["h"] for c in window[:mid]]
         if not prior: return None
         level = max(prior)
-        candidates = []
         for j in range(mid, len(window)):
             if window[j]["h"] > level and window[j]["c"] < level:
-                bars_old = len(window) - 1 - j
-                if bars_old <= max_bars_old:
-                    candidates.append({"level": level, "index": n - lookback + j, "bars_old": bars_old})
-        if not candidates: return None
-        candidates.sort(key=lambda x: x["index"], reverse=True)
-        return candidates[0]
+                return {"level": level, "index": n - lookback + j}
+    return None
