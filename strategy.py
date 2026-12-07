@@ -28,7 +28,7 @@ SWEEP_LOOKBACK = 40
 TP1_R = 2.0
 TP2_R = 4.0
 TP3_R = 6.0
-TREND_MIN_SEP_PCT = 0.10
+TREND_MIN_SEP_PCT = 0.05
 # -----------------
 
 def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
@@ -179,14 +179,12 @@ def analyze(snap, bid, ask):
     else:
         return _wait(["Bull and bear tied (%d / %d)" % (bull, bear)], market, price, spread, bull, bear)
 
-    # فلتر الترند المزدوج
+    # فلتر الترند (H1 فقط الآن)
     counter_trend = False
-    if direction == "BUY":
-        if h1_trend == "BEARISH" or m15_trend == "BEARISH":
-            counter_trend = True
-    elif direction == "SELL":
-        if h1_trend == "BULLISH" or m15_trend == "BULLISH":
-            counter_trend = True
+    if direction == "BUY" and h1_trend == "BEARISH":
+        counter_trend = True
+    elif direction == "SELL" and h1_trend == "BULLISH":
+        counter_trend = True
 
     required = config.MIN_SIGNAL_SCORE + (config.COUNTER_TREND_EXTRA_SCORE if counter_trend else 0)
 
@@ -225,8 +223,8 @@ def analyze(snap, bid, ask):
     reasons.append("SL = %.2f %s (risk %.2f %s), TP1=%.2f TP2=%.2f TP3=%.2f"
                    % (risk, config.UNIT, risk, config.UNIT, tp1, tp2, tp3))
 
-    quality = "H1/M15 aligned" if (direction == "BUY" and h1_trend == "BULLISH") or \
-                                  (direction == "SELL" and h1_trend == "BEARISH") else "counter-trend"
+    quality = "H1 aligned" if (direction == "BUY" and h1_trend == "BULLISH") or \
+                            (direction == "SELL" and h1_trend == "BEARISH") else "counter-trend"
 
     r = lambda x: round(x, config.DIGITS)
     return {
@@ -248,4 +246,4 @@ def analyze(snap, bid, ask):
         "market": market,
         "parts": [],
         "time": time.time(),
-            }
+                 }
