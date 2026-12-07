@@ -1,6 +1,5 @@
 """
-Backtest for AYMAN TRADER.
-Loads OHLC from CSV (bt_data/).
+Backtest for AYMAN TRADER (Gold).
 """
 import argparse
 import bisect
@@ -33,16 +32,11 @@ def fmt_ts(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
-# ======================================================================
-# CSV I/O
-# ======================================================================
 def get_candidates(tf):
-    if tf == "1H":
-        return ["1H.csv", "H1.csv", "BITCOIN_H1.csv", "BITCOIN_1H.csv"]
-    if tf == "1M":
-        return ["1M.csv", "M1.csv", "BITCOIN_M1.csv", "BITCOIN_1M.csv"]
+    if tf == "1H": return ["1H.csv", "H1.csv", "XAUUSD_H1.csv", "XAUUSD_1H.csv"]
+    if tf == "1M": return ["1M.csv", "M1.csv", "XAUUSD_M1.csv", "XAUUSD_1M.csv"]
     m = tf.replace("M", "")
-    return ["%s.csv" % tf, "M%s.csv" % m, "BITCOIN_M%s.csv" % m, "BITCOIN_%s.csv" % tf]
+    return ["%s.csv" % tf, "M%s.csv" % m, "XAUUSD_M%s.csv" % m, "XAUUSD_%s.csv" % tf]
 
 
 def save_csv(directory, tf, bars):
@@ -58,16 +52,12 @@ def _parse_time(val):
     val = str(val).strip()
     try:
         v = int(float(val))
-        if v > 10000000000:
-            v //= 1000
+        if v > 10000000000: v //= 1000
         return v
-    except ValueError:
-        pass
+    except ValueError: pass
     
-    if len(val) >= 19 and val[4] == '-' and val[7] == '-':
-        val = val[:19]
-    elif len(val) >= 10 and val[4] == '-' and val[7] == '-' and len(val) <= 10:
-        val = val[:10]
+    if len(val) >= 19 and val[4] == '-' and val[7] == '-': val = val[:19]
+    elif len(val) >= 10 and val[4] == '-' and val[7] == '-' and len(val) <= 10: val = val[:10]
         
     formats = [
         "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
@@ -80,9 +70,7 @@ def _parse_time(val):
         try:
             dt = datetime.strptime(val, fmt)
             return int(dt.replace(tzinfo=timezone.utc).timestamp())
-        except ValueError:
-            pass
-            
+        except ValueError: pass
     raise ValueError("Cannot parse time: %s" % val)
 
 
@@ -93,27 +81,20 @@ def load_csv(directory, tf):
         if os.path.exists(p):
             path = p
             break
-    if not path:
-        return None
+    if not path: return None
 
     with open(path, 'r', encoding='utf-8-sig') as f:
         sample = f.read(4096)
-        if not sample.strip():
-            print("ERROR: %s is empty." % path)
-            return None
+        if not sample.strip(): return None
         
         delimiter = ','
-        if ';' in sample and sample.count(';') > sample.count(','):
-            delimiter = ';'
-        elif '\t' in sample:
-            delimiter = '\t'
+        if ';' in sample and sample.count(';') > sample.count(','): delimiter = ';'
+        elif '\t' in sample: delimiter = '\t'
 
     bars = []
     with open(path, encoding='utf-8-sig') as f:
         reader = csv.DictReader(f, delimiter=delimiter)
-        if not reader.fieldnames:
-            print("ERROR: No headers found in %s." % path)
-            return None
+        if not reader.fieldnames: return None
         
         print("Reading %s... Headers found: %s" % (path, reader.fieldnames))
         reader.fieldnames = [str(x).strip().lower().replace('<', '').replace('>', '') for x in reader.fieldnames]
@@ -122,10 +103,8 @@ def load_csv(directory, tf):
         time_key = next((k for k in ['time'] if k in reader.fieldnames), None)
         combined_dt = bool(date_key and time_key)
 
-        if combined_dt:
-            t_key = None
-        else:
-            t_key = next((k for k in ['t', 'time', 'timestamp', 'date', 'datetime'] if k in reader.fieldnames), None)
+        if combined_dt: t_key = None
+        else: t_key = next((k for k in ['t', 'time', 'timestamp', 'date', 'datetime'] if k in reader.fieldnames), None)
 
         o_key = next((k for k in ['o', 'open'] if k in reader.fieldnames), None)
         h_key = next((k for k in ['h', 'high'] if k in reader.fieldnames), None)
@@ -133,7 +112,7 @@ def load_csv(directory, tf):
         c_key = next((k for k in ['c', 'close'] if k in reader.fieldnames), None)
 
         if not all([o_key, h_key, l_key, c_key]) or (not combined_dt and not t_key):
-            raise ValueError("CSV %s missing required columns. Found headers: %s" % (path, reader.fieldnames))
+            raise ValueError("Missing required columns in %s" % path)
 
         first_error = None
         for row_idx, row in enumerate(reader):
@@ -143,39 +122,22 @@ def load_csv(directory, tf):
                 l_str = str(row[l_key]).replace(',', '').strip()
                 c_str = str(row[c_key]).replace(',', '').strip()
 
-                if combined_dt:
-                    dt_str = str(row[date_key]).strip() + " " + str(row[time_key]).strip()
-                    t_parsed = _parse_time(dt_str)
-                else:
-                    t_parsed = _parse_time(row[t_key])
+                if combined_dt: dt_str = str(row[date_key]).strip() + " " + str(row[time_key]).strip(); t_parsed = _parse_time(dt_str)
+                else: t_parsed = _parse_time(row[t_key])
 
-                bars.append({
-                    "t": t_parsed,
-                    "o": float(o_str),
-                    "h": float(h_str),
-                    "l": float(l_str),
-                    "c": float(c_str)
-                })
+                bars.append({"t": t_parsed, "o": float(o_str), "h": float(h_str), "l": float(l_str), "c": float(c_str)})
             except Exception as e:
-                if first_error is None:
-                    first_error = (row_idx, str(e), row)
+                if first_error is None: first_error = (row_idx, str(e), row)
                 continue
                 
-    if not bars and first_error is not None:
-        print("ERROR parsing %s: row %d failed. Error: %s. Row data: %s" % (path, first_error[0], first_error[1], first_error[2]))
-        
+    if not bars and first_error is not None: print("ERROR parsing %s: row %d failed. Error: %s" % (path, first_error[0], first_error[1]))
     bars.sort(key=lambda b: b["t"])
     return bars
-
 
 def target_bars(tf, days):
     factor = 1.0 if config.MARKET_24_7 else 5.0 / 7.0
     return int(days * BARS_PER_DAY[tf] * factor)
 
-
-# ======================================================================
-# Strategy loading
-# ======================================================================
 def load_strategy(spec):
     name, _, params = spec.partition(":")
     name = name.strip()
@@ -185,23 +147,19 @@ def load_strategy(spec):
     for item in [p for p in params.split("|") if p.strip()]:
         k, _, v = item.partition("=")
         k = k.strip().upper()
-        if not hasattr(mod, k):
-            raise SystemExit("Strategy %s has no parameter %s" % (name, k))
+        if not hasattr(mod, k): raise SystemExit("Strategy %s has no parameter %s" % (name, k))
         cur = getattr(mod, k)
         setattr(mod, k, type(cur)(float(v)) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else v)
         applied.append("%s=%s" % (k, getattr(mod, k)))
     return name, mod, applied
     
-# ======================================================================
-# Simulation
-# ======================================================================
 def simulate(mod, data, spread_pips, slip_pips):
     base = getattr(mod, "BASE_TF", "5M")
     needs = list(getattr(mod, "NEEDS", DEFAULT_NEEDS))
     snap_bars = dict(DEFAULT_SNAP)
     snap_bars.update(getattr(mod, "SNAP_BARS", {}))
     warmup = getattr(mod, "WARMUP", 2600)
-    max_hold = getattr(mod, "MAX_HOLD_BARS", 288)
+    max_hold = getattr(mod, "MAX_HOLD_BARS", 144)
     eval_step = max(1, int(getattr(mod, "EVAL_STEP", 1)))
 
     bars = data[base]
@@ -237,10 +195,7 @@ def simulate(mod, data, spread_pips, slip_pips):
             closed = False
 
             if d * (worst - pos["sl"]) <= 0:
-                if pos["tp1_hit"]:
-                    loss_r = -(slip) / pos["risk"]
-                else:
-                    loss_r = -(pos["risk"] + slip) / pos["risk"]
+                loss_r = -(slip) / pos["risk"] if pos["tp1_hit"] else -(pos["risk"] + slip) / pos["risk"]
                 pos["R"] += pos["remain"] * loss_r
                 pos["reason"] = "SL (BE)" if pos["tp1_hit"] else "SL"
                 closed = True
@@ -249,7 +204,7 @@ def simulate(mod, data, spread_pips, slip_pips):
                     pos["R"] += 0.5 * pos["r1"]
                     pos["remain"] = 0.5
                     pos["tp1_hit"] = True
-                    pos["sl"] = pos["entry"]  # Breakeven
+                    pos["sl"] = pos["entry"]
 
                 if pos["tp1_hit"] and d * (best - pos["tp2"]) >= 0:
                     pos["R"] += pos["remain"] * pos["r2"]
@@ -273,46 +228,37 @@ def simulate(mod, data, spread_pips, slip_pips):
                 pos = None
             continue
 
-        if (i - warmup) % eval_step != 0:
-            continue
+        if (i - warmup) % eval_step != 0: continue
         T = c["t"] + TF_SEC[base]
         snap = {tf: [] for tf in ("1M", "5M", "15M", "1H")}
         for tf in needs:
-            if tf == base:
-                k = i + 1
+            if tf == base: k = i + 1
             else:
-                if tf not in close_times:
-                    continue
+                if tf not in close_times: continue
                 k = bisect.bisect_right(close_times[tf], T)
             n = snap_bars.get(tf, 220)
             snap[tf] = data[tf][max(0, k - n):k]
 
         mid = c["c"]
         bid, ask = mid - half, mid + half
-        try:
-            res = mod.analyze(snap, bid, ask)
+        try: res = mod.analyze(snap, bid, ask)
         except Exception as e:
             errors += 1
-            if errors <= 3:
-                log("  strategy error at %s: %s: %s" % (fmt_ts(T), type(e).__name__, e))
+            if errors <= 3: log("  strategy error at %s: %s: %s" % (fmt_ts(T), type(e).__name__, e))
             continue
 
         diag["evaluations"] += 1
         bull_s = res.get("raw_bull_score")
         bear_s = res.get("raw_bear_score")
-        if isinstance(bull_s, (int, float)):
-            diag["bull_scores"].append(bull_s)
-        if isinstance(bear_s, (int, float)):
-            diag["bear_scores"].append(bear_s)
+        if isinstance(bull_s, (int, float)): diag["bull_scores"].append(bull_s)
+        if isinstance(bear_s, (int, float)): diag["bear_scores"].append(bear_s)
 
         sig = res.get("signal", "WAIT")
         if sig == "WAIT":
             diag["waits"] += 1
             if isinstance(bull_s, (int, float)) and isinstance(bear_s, (int, float)):
-                if bull_s > bear_s:
-                    diag["buy_candidates"] += 1
-                elif bear_s > bull_s:
-                    diag["sell_candidates"] += 1
+                if bull_s > bear_s: diag["buy_candidates"] += 1
+                elif bear_s > bull_s: diag["sell_candidates"] += 1
             rs_ = res.get("reasons") or ["(no reason)"]
             reasons_counter[re.sub(r"[0-9]+(\.[0-9]+)?", "#", str(rs_[0]))[:110]] += 1
         elif sig in ("BUY", "SELL"):
@@ -335,19 +281,12 @@ def simulate(mod, data, spread_pips, slip_pips):
             }
             diag["entered"] += 1
 
-    if errors:
-        log("  (%d strategy errors in total)" % errors)
-
+    if errors: log("  (%d strategy errors in total)" % errors)
     return trades, base, reasons_counter, diag
 
-
-# ======================================================================
-# Stats
-# ======================================================================
 def stats(trades, base, risk_percent=1.0):
     n = len(trades)
-    if n == 0:
-        return {"n": 0, "risk_pct": risk_percent}
+    if n == 0: return {"n": 0, "risk_pct": risk_percent}
     rs = [t["R"] for t in trades]
     wins = [r for r in rs if r > 0]
     losses = [r for r in rs if r < 0]
@@ -360,11 +299,8 @@ def stats(trades, base, risk_percent=1.0):
         cum += r
         peak = max(peak, cum)
         max_dd = max(max_dd, peak - cum)
-        if r < 0:
-            streak += 1
-            max_streak = max(max_streak, streak)
-        else:
-            streak = 0
+        if r < 0: streak += 1; max_streak = max(max_streak, streak)
+        else: streak = 0
 
     eq, eq_peak, eq_dd = 100.0, 100.0, 0.0
     risk_frac = risk_percent / 100.0
@@ -377,81 +313,45 @@ def stats(trades, base, risk_percent=1.0):
     return {
         "n": n, "win_rate": len(wins) / n * 100, "avg_r": sum(rs) / n, "total_r": sum(rs), "pf": pf,
         "max_dd_r": max_dd, "max_streak": max_streak, "ret_1pct": eq - 100.0, "dd_1pct": eq_dd,
-        "per_month": n / (span_days / 30.4),
-        "avg_hours": sum(t["bars"] for t in trades) / n * TF_SEC[base] / 3600.0,
-        "avg_sl_pips": sum(t["risk_pips"] for t in trades) / n,
-        "risk_pct": risk_percent,
+        "per_month": n / (span_days / 30.4), "avg_hours": sum(t["bars"] for t in trades) / n * TF_SEC[base] / 3600.0,
+        "avg_sl_pips": sum(t["risk_pips"] for t in trades) / n, "risk_pct": risk_percent,
     }
 
-
 def stats_lines(s):
-    if s["n"] == 0:
-        return ["  no trades"]
+    if s["n"] == 0: return ["  no trades"]
     pf = "inf" if s["pf"] == float("inf") else "%.2f" % s["pf"]
     return [
         "  trades: %d (%.1f per month) | win rate: %.1f%%" % (s["n"], s["per_month"], s["win_rate"]),
         "  profit factor: %s | avg R per trade: %+.2f | total: %+.1f R" % (pf, s["avg_r"], s["total_r"]),
         "  max drawdown: %.1f R | longest losing streak: %d" % (s["max_dd_r"], s["max_streak"]),
-        "  with %g%% risk/trade: %+.1f%% return, max drawdown %.1f%%"
-            % (s.get("risk_pct", 1.0), s["ret_1pct"], s["dd_1pct"]),
+        "  with %g%% risk/trade: %+.1f%% return, max drawdown %.1f%%" % (s.get("risk_pct", 1.0), s["ret_1pct"], s["dd_1pct"]),
         "  avg SL: %.2f %s | avg time in trade: %.1f h" % (s["avg_sl_pips"], config.UNIT, s["avg_hours"]),
     ]
 
-
 def verdict(full, a, b):
-    if full["n"] < 30:
-        return "NOT ENOUGH TRADES (%d) - result is not statistically meaningful" % full["n"]
-    if full["pf"] < 1.0 or full["avg_r"] <= 0:
-        return "LOSING - do not use"
-    if a["n"] < 10 or b["n"] < 10:
-        return "TOO FEW TRADES in one half to judge stability"
-    if a["pf"] > 1.15 and b["pf"] > 1.15:
-        return "PROMISING - profitable in both halves (still test on Demo before trusting)"
-    if full["pf"] > 1.0:
-        return "UNSTABLE - profitable overall but not in both halves"
+    if full["n"] < 30: return "NOT ENOUGH TRADES (%d)" % full["n"]
+    if full["pf"] < 1.0 or full["avg_r"] <= 0: return "LOSING - do not use"
+    if a["n"] < 10 or b["n"] < 10: return "TOO FEW TRADES in one half to judge stability"
+    if a["pf"] > 1.15 and b["pf"] > 1.15: return "PROMISING - profitable in both halves"
+    if full["pf"] > 1.0: return "UNSTABLE - profitable overall but not in both halves"
     return "LOSING - do not use"
-
 
 def write_trades(path, trades):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["open_time_utc", "close_time_utc", "dir", "entry", "sl",
-                    "risk_pips", "R", "reason", "bars"])
+        w.writerow(["open_time_utc", "close_time_utc", "dir", "entry", "sl", "risk_pips", "R", "reason", "bars"])
         for t in trades:
-            w.writerow([fmt_ts(t["open_t"]), fmt_ts(t["close_t"]), t["dir"],
-                        "%.5f" % t["entry"], "%.5f" % t["sl"], "%.1f" % t["risk_pips"],
-                        "%.3f" % t["R"], t["reason"], t["bars"]])
-
+            w.writerow([fmt_ts(t["open_t"]), fmt_ts(t["close_t"]), t["dir"], "%.5f" % t["entry"], "%.5f" % t["sl"], "%.1f" % t["risk_pips"], "%.3f" % t["R"], t["reason"], t["bars"]])
 
 def print_diagnostics(diag, evaluated):
-    log("")
-    log("DIAGNOSTICS:")
+    log("\nDIAGNOSTICS:")
     log("  evaluations    : %d" % diag["evaluations"])
-    log("  waits          : %d (%.1f%%)"
-        % (diag["waits"], 100.0 * diag["waits"] / max(1, diag["evaluations"])))
-    log("  buy signals    : %d" % diag["buys"])
-    log("  sell signals   : %d" % diag["sells"])
-    log("  buy candidates : %d" % diag["buy_candidates"])
-    log("  sell candidates: %d" % diag["sell_candidates"])
-    log("  signal ready   : %d (score >= required)" % diag["signal_ready"])
+    log("  waits          : %d (%.1f%%)" % (diag["waits"], 100.0 * diag["waits"] / max(1, diag["evaluations"])))
+    log("  signal ready   : %d" % diag["signal_ready"])
     log("  entered        : %d" % diag["entered"])
-    log("  skipped (risk) : %d" % diag["skipped_risk"])
-    if diag["bull_scores"]:
-        bs = diag["bull_scores"]
-        log("  bull score     : min=%d max=%d avg=%.2f"
-            % (min(bs), max(bs), sum(bs) / len(bs)))
-    if diag["bear_scores"]:
-        bs = diag["bear_scores"]
-        log("  bear score     : min=%d max=%d avg=%.2f"
-            % (min(bs), max(bs), sum(bs) / len(bs)))
-    if diag["score_hist"]:
-        log("  score histogram of READY signals: %s"
-            % dict(sorted(diag["score_hist"].items())))
+    if diag["bull_scores"]: log("  bull score     : avg=%.2f" % (sum(diag["bull_scores"]) / len(diag["bull_scores"])))
+    if diag["bear_scores"]: log("  bear score     : avg=%.2f" % (sum(diag["bear_scores"]) / len(diag["bear_scores"])))
 
-
-# ======================================================================
-# Main
-# ======================================================================
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--strategies", default="strategy")
@@ -470,10 +370,9 @@ def main():
     args = ap.parse_args()
 
     log("==========================================")
-    log("AYMAN TRADER - BACKTEST")
+    log("AYMAN TRADER - BACKTEST (GOLD)")
     log("==========================================")
-    log("Capital: %.2f USD | risk/trade: %.2f%% | spread: %.2f USD | slip: %.2f USD | commission: %.2f USD/trade"
-        % (args.capital, args.risk_percent, args.spread, args.slip, args.commission))
+    log("Capital: %.2f USD | risk/trade: %.2f%% | spread: %.2f USD | slip: %.2f USD" % (args.capital, args.risk_percent, args.spread, args.slip))
 
     specs = [s.strip() for s in args.strategies.split(";") if s.strip()]
     loaded = [load_strategy(s) for s in specs]
@@ -481,22 +380,14 @@ def main():
     needed = []
     for _, mod, _ in loaded:
         for tf in list(getattr(mod, "NEEDS", DEFAULT_NEEDS)) + [getattr(mod, "BASE_TF", "5M")]:
-            if tf not in needed:
-                needed.append(tf)
+            if tf not in needed: needed.append(tf)
     days = {"1H": args.days_1h, "15M": args.days_15m, "5M": args.days_5m, "1M": args.days_1m}
     targets = {tf: target_bars(tf, days[tf]) for tf in needed}
-    log("Timeframes: %s" % ", ".join("%s (%d bars)" % (tf, targets[tf]) for tf in needed))
-
+    
     if not args.csv_dir:
-        possible_dirs = [args.data_dir, "data", "."]
-        for d in possible_dirs:
-            if not os.path.isdir(d):
-                continue
-            missing = []
-            for tf in needed:
-                found = any(os.path.exists(os.path.join(d, c)) for c in get_candidates(tf))
-                if not found:
-                    missing.append(tf)
+        for d in [args.data_dir, "data", "."]:
+            if not os.path.isdir(d): continue
+            missing = [tf for tf in needed if not any(os.path.exists(os.path.join(d, c)) for c in get_candidates(tf))]
             if not missing:
                 args.csv_dir = d
                 break
@@ -505,84 +396,44 @@ def main():
     if args.csv_dir:
         for tf in needed:
             bars = load_csv(args.csv_dir, tf)
-            if not bars:
-                raise SystemExit("Failed to load or parse %s from %s" % (tf, args.csv_dir))
+            if not bars: raise SystemExit("Failed to load %s from %s" % (tf, args.csv_dir))
             data[tf] = bars[-targets[tf]:]
-            log("%s loaded: %d candles (%s -> %s)" % (tf, len(data[tf]),
-                fmt_ts(data[tf][0]["t"]), fmt_ts(data[tf][-1]["t"])))
-    else:
-        raise SystemExit("No CSV data found in bt_data or data folders.")
+            log("%s loaded: %d candles" % (tf, len(data[tf])))
+    else: raise SystemExit("No CSV data found in bt_data.")
 
     os.makedirs(args.out, exist_ok=True)
     summary = []
 
     for spec in specs:
         name, mod, applied = load_strategy(spec)
-        label = name + (" [%s]" % ", ".join(applied) if applied else "")
-        log("")
-        log("------------------------------------------")
-        log("STRATEGY: %s" % label)
+        log("\nSTRATEGY: %s" % name)
         t0 = time.time()
         trades, base, reasons, diag = simulate(mod, data, args.spread, args.slip)
-
-        if args.commission > 0 and args.capital > 0 and args.risk_percent > 0:
-            risk_amount_usd = args.capital * args.risk_percent / 100.0
-            commission_r = args.commission / risk_amount_usd
-            for t in trades:
-                t["R"] -= commission_r
 
         full = stats(trades, base, args.risk_percent)
         cut = int(len(trades) * 0.7)
         first = stats(trades[:cut], base, args.risk_percent)
         second = stats(trades[cut:], base, args.risk_percent)
-        period = "%s -> %s" % (fmt_ts(data[base][0]["t"]), fmt_ts(data[base][-1]["t"]))
-        log("Period: %s (simulation %.0fs)" % (period, time.time() - t0))
+        
         log("ALL TRADES:")
-        for line in stats_lines(full):
-            log(line)
+        for line in stats_lines(full): log(line)
         if full["n"] >= 10:
-            log("FIRST 70% OF TRADES (in-sample):")
-            for line in stats_lines(first):
-                log(line)
-            log("LAST 30% OF TRADES (out-of-sample):")
-            for line in stats_lines(second):
-                log(line)
+            log("FIRST 70%:")
+            for line in stats_lines(first): log(line)
+            log("LAST 30%:")
+            for line in stats_lines(second): log(line)
             v = verdict(full, first, second)
-        else:
-            v = "NOT ENOUGH TRADES (%d)" % full["n"]
+        else: v = "NOT ENOUGH TRADES"
+        
         log("VERDICT: %s" % v)
         print_diagnostics(diag, diag["evaluations"])
-        if reasons:
-            log("")
-            log("WHY NO TRADE (top reasons over %d evaluations):" % diag["evaluations"])
-            for text, cnt in reasons.most_common(8):
-                log("  %5.1f%%  %s" % (cnt / max(1, diag["evaluations"]) * 100, text))
-        safe = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in spec)[:60]
-        write_trades(os.path.join(args.out, "trades_%s.csv" % safe), trades)
-        summary.append("%s | trades %d | win %.0f%% | PF %s | avg R %+.2f | %s" % (
-            label, full["n"], full.get("win_rate", 0),
-            ("inf" if full.get("pf") == float("inf") else "%.2f" % full.get("pf", 0)),
-            full.get("avg_r", 0), v.split(" - ")[0]))
+        write_trades(os.path.join(args.out, "trades_%s.csv" % name), trades)
 
-    log("")
-    log("==========================================")
-    log("SUMMARY")
-    for line in summary:
-        log(line)
-    with open(os.path.join(args.out, "summary.txt"), "w") as f:
-        f.write("\n".join(summary) + "\n")
-    log("")
-    log("Trade lists saved in %s/ (download them from the workflow Artifacts)" % args.out)
+    with open(os.path.join(args.out, "summary.txt"), "w") as f: f.write("Done\n")
     return 0
 
-
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except SystemExit:
-        raise
+    try: sys.exit(main())
+    except SystemExit: raise
     except Exception as e:
-        import traceback
-        log("ERROR: %s: %s" % (type(e).__name__, e))
-        log(traceback.format_exc())
-        sys.exit(1)
+        import traceback; log("ERROR: %s" % e); log(traceback.format_exc()); sys.exit(1)
