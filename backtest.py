@@ -251,15 +251,6 @@ def simulate(mod, data, spread_pips, slip_pips):
                     pos["tp1_hit"] = True
                     pos["sl"] = pos["entry"]  # Breakeven
 
-                # --- Trailing Stop Logic ---
-                if pos["tp1_hit"]:
-                    current_r = d * (best - pos["entry"]) / pos["risk"]
-                    if current_r >= 3.0:
-                        pos["sl"] = max(pos["sl"], pos["entry"] + d * 1.0 * pos["risk"])
-                    elif current_r >= 2.5:
-                        pos["sl"] = max(pos["sl"], pos["entry"] + d * 0.5 * pos["risk"])
-                # ---------------------------
-
                 if pos["tp1_hit"] and d * (best - pos["tp2"]) >= 0:
                     pos["R"] += pos["remain"] * pos["r2"]
                     pos["remain"] = 0.0
