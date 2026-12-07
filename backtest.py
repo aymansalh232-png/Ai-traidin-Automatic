@@ -61,7 +61,8 @@ def download(tfs, targets):
     secret = os.environ.get("CTRADER_CLIENT_SECRET", "").strip()
     token = os.environ.get("CTRADER_ACCESS_TOKEN", "").strip()
     if not (cid and secret and token):
-        raise RuntimeError("cTrader secrets missing! Check GitHub Secrets.")
+    print("DEBUG INFO: CID length=%d, Secret length=%d, Token length=%d" % (len(cid), len(secret), len(token)))
+    raise RuntimeError("cTrader secrets missing! Check GitHub Secrets.")
 
     COUNT = 3000
     store = {tf: {} for tf in tfs}
