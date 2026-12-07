@@ -8,15 +8,21 @@ def calc_volume(risk_usd, sl_dist, balance, min_vol, step_vol, max_vol):
     if sl_dist <= 0:
         return None, False, "SL distance <= 0"
 
+    # تحديد المقياس بناءً على الحد الأدنى للوسيط
+    if min_vol >= 100:
+        scale = 10000  # يعني 100 = 0.01 لوت
+    else:
+        scale = 100    # يعني 1 = 0.01 لوت
+
     lots = risk_usd / (sl_dist * 100.0)
-    raw_vol = int(round(lots * 100))
+    raw_vol = int(round(lots * scale))
 
     if step_vol > 1:
         raw_vol = (raw_vol // step_vol) * step_vol
     if raw_vol < min_vol:
         raw_vol = min_vol
 
-    min_risk = (raw_vol / 100.0) * sl_dist * 100.0
+    min_risk = (raw_vol / scale) * sl_dist * 100.0
     if min_risk > config.MAX_RISK_MULTIPLIER * risk_usd:
         return None, False, ("min lot risks $%.2f (%.1f%% of balance) > %.1fx target $%.2f"
                              % (min_risk, min_risk / balance * 100.0, config.MAX_RISK_MULTIPLIER, risk_usd))
