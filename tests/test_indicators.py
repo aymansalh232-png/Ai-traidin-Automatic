@@ -7,6 +7,12 @@ def test_fvg_validity():
     candles = make_candles(10)
     candles[5] = {"t": 1500, "o": 100, "h": 110, "l": 100, "c": 110}
     candles[6] = {"t": 1800, "o": 110, "h": 120, "l": 110, "c": 120}
+    
+    # نجعل الشموع اللاحقة تغلق فوق قاع الفجوة (105) حتى لا يتم كسرها
+    candles[7] = {"t": 2100, "o": 120, "h": 125, "l": 115, "c": 120}
+    candles[8] = {"t": 2400, "o": 120, "h": 125, "l": 115, "c": 120}
+    candles[9] = {"t": 2700, "o": 120, "h": 125, "l": 115, "c": 120}
+    
     fvg = detect_fvg(candles, "BUY", lookback=10)
     assert fvg is not None
     assert fvg["low"] == 105
