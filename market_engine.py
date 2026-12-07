@@ -1,22 +1,16 @@
 import time
 from datetime import datetime, timezone
-
 import config
-
 
 def is_market_closed(ts=None):
     if config.MARKET_24_7:
         return False
     dt = datetime.fromtimestamp(ts if ts is not None else time.time(), timezone.utc)
     wd = dt.weekday()
-    if wd == 5:
-        return True
-    if wd == 4 and dt.hour >= 22:
-        return True
-    if wd == 6 and dt.hour < 22:
-        return True
+    if wd == 5: return True
+    if wd == 4 and dt.hour >= 22: return True
+    if wd == 6 and dt.hour < 22: return True
     return False
-
 
 class MarketEngine:
     def __init__(self):
@@ -43,10 +37,8 @@ class MarketEngine:
             lst = self.candles[tf]
             if lst and lst[-1]["t"] == bucket:
                 c = lst[-1]
-                if mid > c["h"]:
-                    c["h"] = mid
-                if mid < c["l"]:
-                    c["l"] = mid
+                if mid > c["h"]: c["h"] = mid
+                if mid < c["l"]: c["l"] = mid
                 c["c"] = mid
             elif not lst or bucket > lst[-1]["t"]:
                 lst.append({"t": bucket, "o": mid, "h": mid, "l": mid, "c": mid})
@@ -65,11 +57,9 @@ class MarketEngine:
 
     def price_age(self, now=None):
         now = time.time() if now is None else now
-        if not self.last_tick:
-            return 10 ** 9
+        if not self.last_tick: return 10 ** 9
         return now - self.last_tick
 
     def spread_pips(self):
-        if self.bid is None or self.ask is None:
-            return None
+        if self.bid is None or self.ask is None: return None
         return (self.ask - self.bid) / config.PIP
