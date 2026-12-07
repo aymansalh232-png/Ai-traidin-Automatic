@@ -8,7 +8,8 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAAccountAuthReq, ProtoOAApplicationAuthReq,
     ProtoOAGetAccountListByAccessTokenReq, ProtoOAGetTrendbarsReq,
     ProtoOASubscribeSpotsReq, ProtoOASymbolsListReq,
-    ProtoOATraderReq, ProtoOANewOrderReq, ProtoOAReconcileReq
+    ProtoOATraderReq, ProtoOANewOrderReq, ProtoOAReconcileReq,
+    ProtoOASymbolByIdReq
 )
 from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAOrderType, ProtoOATradeSide
 
@@ -203,9 +204,6 @@ class CTraderFeed:
     def _on_reconcile(self, message):
         self.open_positions = len(message.position)
         log("OPEN POSITIONS: %d" % self.open_positions)
-        
-        if not self.setup_done:
-            self._start_history()
 
     def _on_symbols(self, message):
         wanted = config.SYMBOL_NAME.upper().replace("/", "")
@@ -229,14 +227,22 @@ class CTraderFeed:
             
         self.symbol_id = found
         
-        # استخراج إعدادات اللوت الخاصة بالرمز
-        for s in message.symbol:
-            if s.symbolId == self.symbol_id:
-                self.min_volume = s.minVolume
-                self.step_volume = s.stepVolume
-                self.max_volume = s.maxVolume
-                log("SYMBOL SPECS: minVol=%d, stepVol=%d, maxVol=%d" % (self.min_volume, self.step_volume, self.max_volume))
-                break
+        # الآن نطلب التفاصيل الكاملة للرمز لمعرفة حدود اللوت
+        req = ProtoOASymbolByIdReq()
+        req.ctidTraderAccountId = self.account_id
+        req.symbolId.append(self.symbol_id)
+        self._send(self.gen, req, "symbol details", self._on_symbol_details)
+
+    def _on_symbol_details(self, message):
+        if len(message.symbol) > 0:
+            s = message.symbol[0]
+            self.min_volume = s.minVolume
+            self.step_volume = s.stepVolume
+            self.max_volume = s.maxVolume
+            log("SYMBOL SPECS: minVol=%d, stepVol=%d, maxVol=%d" % (self.min_volume, self.step_volume, self.max_volume))
+        
+        if not self.setup_done:
+            self._start_history()
 
     def _start_history(self):
         log("REQUESTING HISTORICAL DATA...")
@@ -354,7 +360,7 @@ class CTraderFeed:
 
         # حساب الحجم: 1 لوت من الذهب يتحرك 100$ لكل 1$ حركة
         lots = risk_usd / (sl_dist * 100.0)
-        volume = int(lots * 100) # تحويل اللوت إلى الحجم الذي يفهمه cTrader
+        volume = int(round(lots * 100)) 
 
         # ضبط الحجم ليتوافق مع شروط الوسيط
         if volume < self.min_volume:
