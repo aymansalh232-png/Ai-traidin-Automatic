@@ -38,10 +38,9 @@ class CTraderFeed:
         self.symbol_id = None
         
         self.balance = 0.0
-        self.position = None  # سنحفظ تفاصيل الصفقة المفتوحة هنا
+        self.position = None
         self.last_manage_time = 0
 
-        # إعدادات اللوت الافتراضية
         self.min_volume = 1
         self.step_volume = 1
         self.max_volume = 10000
@@ -199,7 +198,6 @@ class CTraderFeed:
         self.balance = message.trader.balance / 100.0
         log("ACCOUNT BALANCE: $%.2f" % self.balance)
         
-        # قراءة الصفقات المفتوحة عند إعادة التشغيل
         req = ProtoOAReconcileReq()
         req.ctidTraderAccountId = self.account_id
         self._send(self.gen, req, "reconcile", self._on_reconcile)
@@ -210,9 +208,9 @@ class CTraderFeed:
             pos = message.position[0]
             self.position = {
                 "id": pos.positionId,
-                "entry": pos.tradeData.entryPrice,
+                "entry": pos.price, # تم تصحيحها هنا
                 "volume": pos.tradeData.volume,
-                "side": pos.tradeData.tradeSide, # 1=BUY, 2=SELL
+                "side": pos.tradeData.tradeSide,
                 "sl": pos.stopLoss,
                 "tp": pos.takeProfit,
                 "open_time": pos.tradeData.openTimestamp
@@ -352,15 +350,13 @@ class CTraderFeed:
         
         self.on_tick(self.bid, self.ask, now)
         
-        # إدارة الصفقة المفتوحة (يتم استدعاؤها كل 5 ثوانٍ لتجنب إرهاق السيرفر)
         if self.position and (now - self.last_manage_time > 5):
             self.last_manage_time = now
             self._manage_position()
 
     def _on_execution(self, msg):
         if msg.executionType == 2: # ORDER_FILLED
-            log(">>> TRADE OPENED: volume=%s @ %.2f" % (msg.order.volume, msg.order.executionPrice))
-            # جلب بيانات الصفقة الجديدة فوراً
+            log(">>> TRADE OPENED: volume=%s @ %.2f" % (msg.order.tradeData.volume, msg.order.executionPrice)) # تم تصحيحها هنا
             req = ProtoOAReconcileReq()
             req.ctidTraderAccountId = self.account_id
             self._send(self.gen, req, "reconcile", self._on_reconcile)
@@ -371,28 +367,23 @@ class CTraderFeed:
             self.position = None
 
     def _manage_position(self):
-        """إدارة الصفقة: مراقبة الوقت (18 ساعة) ونقل الوقف (Breakeven)"""
         pos = self.position
         if not pos: return
 
         now_ms = int(time.time() * 1000)
         hours_open = (now_ms - pos["open_time"]) / (1000 * 3600)
 
-        # 1. مراقبة الوقت (إذا مرت 18 ساعة، أغلق الصفقة)
         if hours_open >= 18:
             log(">>> TIMEOUT: Position open for %.1f hours. Closing..." % hours_open)
             self._close_position(pos["id"], pos["volume"])
             return
 
-        # 2. مراقبة الهدف الأول (TP1) ونقل الوقف
-        # نستنتج مسافة الخطر R من خلال الهدف الثاني (TP2 = Entry + 4R)
         if pos["tp"] > 0 and pos["entry"] > 0:
             risk = abs(pos["tp"] - pos["entry"]) / 4.0
             if risk <= 0: return
             
             if pos["side"] == 1: # BUY
                 tp1 = pos["entry"] + (risk * 2)
-                # إذا وصل السعر للهدف الأول ولم يتم نقل الوقف بعد
                 if self.bid >= tp1 and abs(pos["sl"] - pos["entry"]) > 0.1:
                     log(">>> TP1 HIT (BUY): Partial closing 50%% and moving SL to Breakeven")
                     self._close_position(pos["id"], pos["volume"] // 2)
@@ -434,8 +425,9 @@ class CTraderFeed:
         sl_dist = abs(signal_data["entry"] - signal_data["sl"])
         if sl_dist <= 0: return
 
+        # تم تعديل الحساب ليتوافق مع وسيط FxPro (minVol=100 يعني 0.01 لوت)
         lots = risk_usd / (sl_dist * 100.0)
-        volume = int(round(lots * 100)) 
+        volume = int(round(lots * 10000))
 
         if volume < self.min_volume:
             log("WARNING: Calculated volume %d is below broker minimum %d. Using minimum." % (volume, self.min_volume))
@@ -447,7 +439,7 @@ class CTraderFeed:
         if volume > self.max_volume:
             volume = self.max_volume
 
-        log("CALCULATED VOLUME: %d (%.2f lots) for risk $%.2f" % (volume, volume/100.0, risk_usd))
+        log("CALCULATED VOLUME: %d (%.2f lots) for risk $%.2f" % (volume, volume/10000.0, risk_usd))
 
         req = ProtoOANewOrderReq()
         req.ctidTraderAccountId = self.account_id
@@ -456,8 +448,6 @@ class CTraderFeed:
         req.tradeSide = ProtoOATradeSide.BUY if signal_data["signal"] == "BUY" else ProtoOATradeSide.SELL
         req.volume = volume
         
-        # هام جداً: نضع الوقف ونضع الهدف الثاني (TP2) في السيرفر.
-        # البوت سيتولى إغلاق النصف الأول ونقل الوقف بنفسه.
         req.stopLoss = signal_data["sl"]
         req.takeProfit = signal_data["tp2"]
         
