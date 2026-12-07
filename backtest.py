@@ -259,9 +259,8 @@ def simulate(mod, data, spread_pips, slip_pips, capital, risk_percent):
     errors = 0
     reasons_counter = collections.Counter()
     
-    # محاكاة الحساب بناءً على الإعدادات الممررة
     balance = capital
-    min_vol = 100      # 0.01 لوت (FxPro)
+    min_vol = 100      # 0.01 lot for FxPro
     step_vol = 100
     max_vol = 10000
 
@@ -328,9 +327,13 @@ def simulate(mod, data, spread_pips, slip_pips, capital, risk_percent):
 
         mid = c["c"]
         bid, ask = mid - half, mid + half
-        try: res = mod.analyze(snap, bid, ask)
+        
+        try: 
+            res = mod.analyze(snap, bid, ask)
         except Exception as e:
             errors += 1
+            if errors <= 3:
+                log("  strategy error at %s: %s: %s" % (fmt_ts(T), type(e).__name__, e))
             continue
 
         diag["evaluations"] += 1
@@ -364,7 +367,7 @@ def simulate(mod, data, spread_pips, slip_pips, capital, risk_percent):
                 "open_t": T, "reason": "",
             }
 
-    if errors: log("  (%d strategy errors)" % errors)
+    if errors: log("  (%d strategy errors in total)" % errors)
     return trades, base, reasons_counter, diag
 
 
@@ -429,16 +432,13 @@ def main():
     days = {"1H": args.days_1h, "15M": args.days_15m, "5M": args.days_5m, "1M": args.days_1m}
     targets = {tf: target_bars(tf, days[tf]) for tf in needed}
 
-    # 1. Download from cTrader
     data = download(needed, targets)
     
-    # Save to CSV for artifacts
     for tf in needed:
         save_csv("bt_data", tf, data[tf])
 
     os.makedirs(args.out, exist_ok=True)
 
-    # 2. Run simulation
     for spec in specs:
         name, mod, applied = load_strategy(spec)
         log("\nSTRATEGY: %s" % name)
