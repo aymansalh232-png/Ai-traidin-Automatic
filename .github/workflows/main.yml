@@ -1,16 +1,27 @@
-name: AymanTrader Gold Backtest
+name: AymanTrader Gold AutoTrader
 
 on:
   workflow_dispatch:
+  schedule:
+    # يعمل تلقائياً كل 5 ساعات (لأن البوت يعمل لمدة 5 ساعات و40 دقيقة ثم يتوقف، فنعيد تشغيله)
+    - cron: '0 */5 * * *'
+
+# ميزة أمان: تمنع تشغيل نسختين من البوت في نفس الوقت
+concurrency:
+  group: gold-autotrader
+  cancel-in-progress: false
 
 jobs:
-  backtest:
+  trade:
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
@@ -19,26 +30,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Backtest (Downloads Gold from cTrader)
+      - name: Run AutoTrader
         env:
           CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID }}
           CTRADER_CLIENT_SECRET: ${{ secrets.CTRADER_CLIENT_SECRET }}
           CTRADER_ACCESS_TOKEN: ${{ secrets.CTRADER_ACCESS_TOKEN }}
         run: |
-          python backtest.py \
-            --capital 1000 \
-            --risk-percent 0.5 \
-            --spread 2.5 \
-            --slippage 0.5 \
-            --commission 0 \
-            --output backtest_results \
-            --strategies strategy
-
-      - name: Upload Results and Data
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gold-backtest-results
-          path: |
-            backtest_results/
-            bt_data/
+          python main.py
