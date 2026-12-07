@@ -10,7 +10,7 @@ NEEDS = ["5M", "15M", "1H"]
 SNAP_BARS = {"5M": 220, "15M": 220, "1H": 220}
 WARMUP = 2600
 EVAL_STEP = 1
-MAX_HOLD_BARS = 216  # 12 hours
+MAX_HOLD_BARS = 288  # 12 hours
 
 EMA_FAST = 20
 EMA_SLOW = 50
@@ -22,8 +22,8 @@ OB_LOOKBACK = 40
 SWEEP_LOOKBACK = 40
 
 TP1_R = 2.0
-TP2_R = 4.0
-TP3_R = 6.0
+TP2_R = 5.0
+TP3_R = 7.0
 TREND_MIN_SEP_PCT = 0.05
 
 def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
