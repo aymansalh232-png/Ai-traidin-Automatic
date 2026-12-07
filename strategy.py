@@ -65,13 +65,13 @@ def analyze(snap, bid, ask):
     bull, bear = 0, 0
     rb, rs = [], []
 
-    h1_trend, h1_info = detect_trend(c1h, EMA_FAST, EMA_SLOW, TREND_MIN_SEP_PCT)
+    h1_trend, _ = detect_trend(c1h, EMA_FAST, EMA_SLOW, TREND_MIN_SEP_PCT)
     market.append("H1: %s" % h1_trend)
     if h1_trend == "BULLISH": bull += 2; rb.append("H1 BULLISH")
     elif h1_trend == "BEARISH": bear += 2; rs.append("H1 BEARISH")
     else: bull += 1; bear += 1
 
-    m15_trend, m15_info = detect_trend(c15, EMA_FAST, EMA_SLOW, TREND_MIN_SEP_PCT)
+    m15_trend, _ = detect_trend(c15, EMA_FAST, EMA_SLOW, TREND_MIN_SEP_PCT)
     market.append("M15: %s" % m15_trend)
     if m15_trend == "BULLISH": bull += 2; rb.append("M15 BULLISH")
     elif m15_trend == "BEARISH": bear += 2; rs.append("M15 BEARISH")
@@ -79,23 +79,18 @@ def analyze(snap, bid, ask):
 
     fvg_b = detect_fvg(c15, "BUY", FVG_LOOKBACK)
     fvg_s = detect_fvg(c15, "SELL", FVG_LOOKBACK)
-    if fvg_b: bull += 2; rb.append("Bullish FVG"); market.append("FVG: BULL")
-    elif fvg_s: bear += 2; rs.append("Bearish FVG"); market.append("FVG: BEAR")
-    else: market.append("FVG: NONE")
+    if fvg_b: bull += 2; rb.append("Bullish FVG")
+    elif fvg_s: bear += 2; rs.append("Bearish FVG")
 
     ob_b = detect_order_block(c15, "BUY", OB_LOOKBACK)
     ob_s = detect_order_block(c15, "SELL", OB_LOOKBACK)
-    if ob_b and (not ob_s or ob_b["index"] >= ob_s["index"]):
-        bull += 2; rb.append("Bullish OB"); market.append("OB: BULL")
-    elif ob_s: bear += 2; rs.append("Bearish OB"); market.append("OB: BEAR")
-    else: market.append("OB: NONE")
+    if ob_b and (not ob_s or ob_b["index"] >= ob_s["index"]): bull += 2; rb.append("Bullish OB")
+    elif ob_s: bear += 2; rs.append("Bearish OB")
 
     sw_b = detect_liquidity_sweep(c15, "BUY", SWEEP_LOOKBACK)
     sw_s = detect_liquidity_sweep(c15, "SELL", SWEEP_LOOKBACK)
-    if sw_b and (not sw_s or sw_b["index"] >= sw_s["index"]):
-        bull += 2; rb.append("Swept Low"); market.append("Sweep: BULL")
-    elif sw_s: bear += 2; rs.append("Swept High"); market.append("Sweep: BEAR")
-    else: market.append("Sweep: NONE")
+    if sw_b and (not sw_s or sw_b["index"] >= sw_s["index"]): bull += 2; rb.append("Swept Low")
+    elif sw_s: bear += 2; rs.append("Swept High")
 
     rsi_val = rsi([c["c"] for c in c5], RSI_PERIOD)
     if rsi_val:
@@ -107,8 +102,8 @@ def analyze(snap, bid, ask):
     if not atr_val or atr_val <= 0: return _wait(["ATR not ready"], market, price, spread, bull, bear)
     
     avg_range = sum(c["h"] - c["l"] for c in c5[-100:]) / 100.0
-    vol_ok = 0.5 * avg_range <= atr_val <= 2.5 * avg_range
-    if vol_ok: bull += 1; bear += 1
+    if 0.5 * avg_range <= atr_val <= 2.5 * avg_range:
+        bull += 1; bear += 1
 
     if bull > bear: direction, score, reasons = "BUY", bull, rb
     elif bear > bull: direction, score, reasons = "SELL", bear, rs
