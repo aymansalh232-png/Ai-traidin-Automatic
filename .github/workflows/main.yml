@@ -1,4 +1,4 @@
-name: AymanTrader Backtest
+name: AymanTrader Gold Backtest
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run backtest
+      - name: Run backtest (Downloads data from cTrader)
         env:
           CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID }}
           CTRADER_CLIENT_SECRET: ${{ secrets.CTRADER_CLIENT_SECRET }}
@@ -28,7 +28,17 @@ jobs:
           python backtest.py \
             --capital 1000 \
             --risk-percent 0.5 \
-            --slippage 0 \
+            --spread 2.5 \
+            --slippage 0.5 \
             --commission 0 \
             --output backtest_results \
             --strategies strategy
+
+      - name: Upload Results and Data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gold-backtest-results
+          path: |
+            backtest_results/
+            bt_data/
