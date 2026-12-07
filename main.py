@@ -2,6 +2,8 @@ import platform
 import sys
 import time
 import traceback
+import json
+import os
 from datetime import datetime, timezone
 from twisted.internet import reactor
 from twisted.internet.task import LoopingCall
@@ -18,6 +20,19 @@ def px(v):
 
 def hms(ts=None):
     return datetime.fromtimestamp(time.time() if ts is None else ts, timezone.utc).strftime("%H:%M:%S")
+
+def is_news_blackout(now_ts):
+    if not os.path.exists(config.NEWS_BLACKOUT_FILE):
+        return False
+    try:
+        with open(config.NEWS_BLACKOUT_FILE, "r") as f:
+            data = json.load(f)
+            for window in data.get("windows", []):
+                if window["from"] <= now_ts <= window["to"]:
+                    return True
+    except Exception:
+        pass
+    return False
 
 engine = MarketEngine()
 state = {"code": 0, "scheduled": False, "started": time.time(), "stopping": False}
@@ -60,11 +75,15 @@ def run_analysis():
         now = time.time()
         log("\n========== ANALYSIS %s UTC ==========" % hms(now))
         if is_market_closed(now):
-            log("MARKET CLOSED - analysis skipped")
+            log("MARKET CLOSED")
             return
+        if is_news_blackout(now):
+            log("NEWS BLACKOUT WINDOW - skipping")
+            return
+            
         age = engine.price_age(now)
         if engine.bid is None or age > config.STALE_PRICE_SECONDS:
-            log("NO FRESH PRICE - analysis skipped")
+            log("NO FRESH PRICE")
             return
 
         base_closed = engine.closed(BASE_TF, now)
@@ -75,14 +94,11 @@ def run_analysis():
         result = analyze(snap, engine.bid, engine.ask)
 
         log("Price: %s | Spread: %.2f" % (px(result.get("price") or 0.0), result.get("spread_pips") or 0.0))
-        log("SIGNAL: %s | score %s/13" % (result["signal"], result.get("score", 0)))
+        log("SIGNAL: %s" % result["signal"])
         
         if result["signal"] in ("BUY", "SELL"):
-            log("Entry %s | SL %s | TP1 %s" % (px(result["entry"]), px(result["sl"]), px(result["tp1"])))
-            log("Setup: %s" % result["setup"])
+            log("Entry %s | SL %s | TP1 %s | TP2 %s" % (px(result["entry"]), px(result["sl"]), px(result["tp1"]), px(result["tp2"])))
             for r in result["reasons"]: log("  - %s" % r)
-            
-            # تنفيذ الصفقة آلياً
             if config.AUTO_TRADE:
                 feed.send_market_order(result)
         else:
@@ -94,16 +110,6 @@ def run_analysis():
     finally:
         schedule_next()
 
-def status_line():
-    now = time.time()
-    if engine.bid is None:
-        log("STATUS %s UTC | waiting for first price" % hms(now))
-        return
-    runtime = int((now - state["started"]) / 60)
-    log("STATUS %s UTC | Bid %s Ask %s | spread %.2f | balance $%.2f | open %d" % (
-        hms(now), px(engine.bid), px(engine.ask), engine.spread_pips() or 0.0,
-        feed.balance if feed else 0.0, feed.open_positions if feed else 0))
-
 def main():
     global feed
     log("==========================================")
@@ -112,8 +118,6 @@ def main():
     
     feed = CTraderFeed(engine, on_ready, on_tick, on_fatal)
 
-    status = LoopingCall(status_line)
-    status.start(config.STATUS_LOG_SECONDS, now=False)
     reactor.callLater(config.MAX_RUNTIME_SECONDS, shutdown, 0, "max runtime reached")
 
     reactor.callWhenRunning(feed.start)
