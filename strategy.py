@@ -12,9 +12,9 @@ NEEDS = ["5M", "15M", "1H"]
 SNAP_BARS = {"5M": 220, "15M": 220, "1H": 220}
 WARMUP = 2600
 EVAL_STEP = 1
-MAX_HOLD_BARS = 144  # 12 ساعة كحد أقصى للصفقة بدلاً من 24
+MAX_HOLD_BARS = 144  # 12 ساعة كحد أقصى للصفقة
 
-# ---- strategy parameters (overridable from backtest.py) ----
+# ---- strategy parameters ----
 EMA_FAST = 20
 EMA_SLOW = 50
 RSI_PERIOD = 14
@@ -24,12 +24,12 @@ FVG_LOOKBACK = 40
 OB_LOOKBACK = 40
 SWEEP_LOOKBACK = 40
 
-# --- إعدادات النسخة الذهبية ---
+# --- إعدادات الأهداف والترند ---
 TP1_R = 2.0
 TP2_R = 4.0
 TP3_R = 6.0
 TREND_MIN_SEP_PCT = 0.05
-# ---------------------
+# -------------------------------
 
 def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
     return {
@@ -179,7 +179,7 @@ def analyze(snap, bid, ask):
     else:
         return _wait(["Bull and bear tied (%d / %d)" % (bull, bear)], market, price, spread, bull, bear)
 
-    # فلتر الترند (H1 و M15 معاً لتصفية الصفقات العكسية)
+    # فلتر الترند (H1 و M15)
     counter_trend = False
     if direction == "BUY":
         if h1_trend == "BEARISH" or m15_trend == "BEARISH":
