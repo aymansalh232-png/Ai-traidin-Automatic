@@ -9,17 +9,22 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAGetAccountListByAccessTokenReq, ProtoOAGetTrendbarsReq,
     ProtoOASubscribeSpotsReq, ProtoOASymbolsListReq,
     ProtoOATraderReq, ProtoOANewOrderReq, ProtoOAReconcileReq,
-    ProtoOASymbolByIdReq, ProtoOAClosePositionReq, ProtoOAAmendPositionSLTPReq
+    ProtoOASymbolByIdReq, ProtoOAClosePositionReq, ProtoOAAmendPositionSLTPReq,
+    ProtoOADealListReq,
 )
-from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAOrderType, ProtoOATradeSide
+from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+    ProtoOAOrderType, ProtoOATradeSide, ProtoOAExecutionType, ProtoOAPositionStatus,
+)
 
 import config
 from market_engine import is_market_closed
+from risk_manager import RiskManager, calc_volume
 
 FATAL_WORDS = ("AUTH", "TOKEN", "CREDENTIAL", "UNAUTHORIZED")
 
 def log(message=""):
     print(message, flush=True)
+
 
 class CTraderFeed:
     def __init__(self, engine, on_ready, on_tick, on_fatal):
@@ -36,14 +41,16 @@ class CTraderFeed:
         self.gen = 0
         self.account_id = None
         self.symbol_id = None
-        
+
         self.balance = 0.0
-        self.position = None
-        self.last_manage_time = 0
+        self.positions = {}  # position_id -> dict
+        self.tp1_done = set()
+        self.risk = RiskManager()
 
         self.min_volume = 1
         self.step_volume = 1
         self.max_volume = 10000
+        self._pending_signal = None
 
         self.setup_done = False
         self.setup_started = time.time()
@@ -90,7 +97,8 @@ class CTraderFeed:
         self.setup_done = False
         self.wait_first_tick = False
         self.bid = self.ask = None
-        self.position = None
+        self.positions = {}
+        self.tp1_done = set()
         self._stop_client()
 
         client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
@@ -147,7 +155,7 @@ class CTraderFeed:
                 else: self._force_reconnect("%s failed" % what)
                 return
             try: on_ok(message)
-            except Exception as e: 
+            except Exception as e:
                 log("Processing error: %s" % e)
                 self._force_reconnect("processing error")
 
@@ -197,49 +205,54 @@ class CTraderFeed:
     def _on_trader_info(self, message):
         self.balance = message.trader.balance / 100.0
         log("ACCOUNT BALANCE: $%.2f" % self.balance)
-        
+        self._rebuild_risk()
+        self._reconcile()
+
+    def _rebuild_risk(self):
+        now_ms = int(time.time() * 1000)
+        day_start_ms = now_ms - (now_ms % 86400000)
+        req = ProtoOADealListReq()
+        req.ctidTraderAccountId = self.account_id
+        req.fromTimestamp = day_start_ms
+        req.toTimestamp = now_ms
+        req.maxRows = 100
+        self._send(self.gen, req, "deal history", self._on_deal_list, on_error=lambda c, d: log("Deal history failed"))
+
+    def _on_deal_list(self, message):
+        deals = []
+        for d in message.deal:
+            deals.append({"close_time": d.executionTimestamp, "profit": d.profit / 100.0})
+        self.risk.rebuild_from_deals(deals, self.balance)
+
+    def _reconcile(self):
         req = ProtoOAReconcileReq()
         req.ctidTraderAccountId = self.account_id
         self._send(self.gen, req, "reconcile", self._on_reconcile)
 
     def _on_reconcile(self, message):
-        self.position = None
-        if len(message.position) > 0:
-            pos = message.position[0]
-            self.position = {
-                "id": pos.positionId,
-                "entry": pos.price, # تم تصحيحها هنا
-                "volume": pos.tradeData.volume,
-                "side": pos.tradeData.tradeSide,
-                "sl": pos.stopLoss,
-                "tp": pos.takeProfit,
-                "open_time": pos.tradeData.openTimestamp
+        self.positions = {}
+        for pos in message.position:
+            if pos.tradeData.symbolId != self.symbol_id: continue
+            self.positions[pos.positionId] = {
+                "id": pos.positionId, "entry": pos.price, "volume": pos.tradeData.volume,
+                "side": pos.tradeData.tradeSide, "sl": pos.stopLoss, "tp": pos.takeProfit,
+                "open_time": pos.tradeData.openTimestamp,
             }
-            log("FOUND OPEN POSITION: ID=%s, Entry=%.2f, SL=%.2f, TP=%.2f, OpenTime=%d" % (
-                self.position["id"], self.position["entry"], self.position["sl"], self.position["tp"], self.position["open_time"]))
-        else:
-            log("OPEN POSITIONS: 0")
+        log("RECONCILE: %d open positions" % len(self.positions))
+        if not self.setup_done:
+            self._start_history()
 
     def _on_symbols(self, message):
         wanted = config.SYMBOL_NAME.upper().replace("/", "")
         found = None
         for s in message.symbol:
-            norm = s.symbolName.upper().replace("/", "")
-            if norm == wanted:
+            if s.symbolName.upper().replace("/", "") == wanted:
                 found = s.symbolId
                 log("SYMBOL FOUND: %s" % s.symbolName)
                 break
         if not found:
-            for s in message.symbol:
-                if "XAU" in s.symbolName.upper():
-                    found = s.symbolId
-                    log("FUZZY MATCH FOUND: %s" % s.symbolName)
-                    break
-        
-        if not found:
-            self.on_fatal("Symbol XAUUSD not found")
+            self.on_fatal("Symbol not found")
             return
-            
         self.symbol_id = found
         
         req = ProtoOASymbolByIdReq()
@@ -254,7 +267,6 @@ class CTraderFeed:
             self.step_volume = s.stepVolume
             self.max_volume = s.maxVolume
             log("SYMBOL SPECS: minVol=%d, stepVol=%d, maxVol=%d" % (self.min_volume, self.step_volume, self.max_volume))
-        
         if not self.setup_done:
             self._start_history()
 
@@ -272,10 +284,8 @@ class CTraderFeed:
 
     def _fetch_tf(self, gen, tf, attempt, done):
         if gen != self.gen: return
-        hours_list = config.HISTORY_LOOKBACK_HOURS[tf]
-        hours = hours_list[min(attempt, len(hours_list) - 1)]
-        last_attempt = attempt >= len(hours_list) - 1
-
+        hours = config.HISTORY_LOOKBACK_HOURS[tf][min(attempt, 2)]
+        last_attempt = attempt >= 2
         to_ms = int(time.time() * 1000)
         from_ms = to_ms - int(hours * 3600 * 1000)
         
@@ -302,15 +312,17 @@ class CTraderFeed:
         bars = []
         for tb in message.trendbar:
             low = tb.low
-            o = low + getattr(tb, "deltaOpen", 0)
-            h = low + getattr(tb, "deltaHigh", 0)
-            c = low + getattr(tb, "deltaClose", 0)
-            bars.append({"t": tb.utcTimestampInMinutes * 60, "o": o / s, "h": h / s, "l": low / s, "c": c / s})
+            bars.append({
+                "t": tb.utcTimestampInMinutes * 60,
+                "o": (low + getattr(tb, "deltaOpen", 0)) / s,
+                "h": (low + getattr(tb, "deltaHigh", 0)) / s,
+                "l": low / s,
+                "c": (low + getattr(tb, "deltaClose", 0)) / s
+            })
         bars.sort(key=lambda b: b["t"])
         return bars
 
     def _subscribe(self, gen):
-        log("SUBSCRIBING TO %s..." % config.SYMBOL_LABEL)
         req = ProtoOASubscribeSpotsReq()
         req.ctidTraderAccountId = self.account_id
         req.symbolId.append(self.symbol_id)
@@ -321,154 +333,184 @@ class CTraderFeed:
         self.setup_done = True
         self.sub_time = time.time()
         self.wait_first_tick = True
-
-    def _on_message(self, gen, message):
-        if gen != self.gen: return
-        try: msg = Protobuf.extract(message)
-        except Exception: return
-        name = type(msg).__name__
-        if name == "ProtoOASpotEvent": self._on_spot(msg)
-        elif name == "ProtoOAExecutionEvent": self._on_execution(msg)
-        elif name in ("ProtoOAAccountDisconnectEvent", "ProtoOAClientDisconnectEvent"):
-            self._force_reconnect(name)
-
-    def _on_spot(self, msg):
-        if msg.symbolId != self.symbol_id: return
-        s = config.PRICE_SCALE
-        if msg.HasField("bid"): self.bid = msg.bid / s
-        if msg.HasField("ask"): self.ask = msg.ask / s
-        if self.bid is None or self.ask is None: return
-        if not (self.bid > 0 and self.ask > 0 and self.ask >= self.bid and (self.ask - self.bid) < config.MAX_VALID_SPREAD):
-            return
-
-        now = time.time()
-        self.last_tick = now
-        if self.wait_first_tick:
-            self.wait_first_tick = False
-            log("LIVE PRICE: Bid=%.2f Ask=%.2f Spread=%.2f" % (self.bid, self.ask, (self.ask - self.bid)))
-            self.on_ready()
         
-        self.on_tick(self.bid, self.ask, now)
-        
-        if self.position and (now - self.last_manage_time > 5):
-            self.last_manage_time = now
-            self._manage_position()
+def _on_message(self, gen, message):
+    if gen != self.gen: return
+    try: msg = Protobuf.extract(message)
+    except Exception: return
+    name = type(msg).__name__
+    if name == "ProtoOASpotEvent": self._on_spot(msg)
+    elif name == "ProtoOAExecutionEvent": self._on_execution(msg)
+    elif name in ("ProtoOAAccountDisconnectEvent", "ProtoOAClientDisconnectEvent"):
+        self._force_reconnect(name)
 
-    def _on_execution(self, msg):
-        if msg.executionType == 2: # ORDER_FILLED
-            log(">>> TRADE OPENED: volume=%s @ %.2f" % (msg.order.tradeData.volume, msg.order.executionPrice)) # تم تصحيحها هنا
-            req = ProtoOAReconcileReq()
-            req.ctidTraderAccountId = self.account_id
-            self._send(self.gen, req, "reconcile", self._on_reconcile)
-        elif msg.executionType == 3: # ORDER_REJECTED
-            log(">>> TRADE REJECTED: %s" % msg.errorCode)
-        elif msg.executionType == 5: # POSITION_CLOSED
-            log(">>> TRADE CLOSED")
-            self.position = None
+def _on_spot(self, msg):
+    if msg.symbolId != self.symbol_id: return
+    s = config.PRICE_SCALE
+    if msg.HasField("bid"): self.bid = msg.bid / s
+    if msg.HasField("ask"): self.ask = msg.ask / s
+    if self.bid is None or self.ask is None: return
+    if not (self.bid > 0 and self.ask > 0 and self.ask >= self.bid and (self.ask - self.bid) < config.MAX_VALID_SPREAD):
+        return
 
-    def _manage_position(self):
-        pos = self.position
-        if not pos: return
+    now = time.time()
+    self.last_tick = now
+    if self.wait_first_tick:
+        self.wait_first_tick = False
+        log("LIVE PRICE: Bid=%.2f Ask=%.2f Spread=%.2f" % (self.bid, self.ask, (self.ask - self.bid)))
+        self.on_ready()
+    self.on_tick(self.bid, self.ask, now)
+    
+    if self.positions and (now - getattr(self, '_last_manage_time', 0) > 5):
+        self._last_manage_time = now
+        self._manage_positions()
 
+def _on_execution(self, msg):
+    etype = msg.executionType
+    name = ProtoOAExecutionType.Name(etype) if etype in ProtoOAExecutionType.values() else str(etype)
+    log("EXECUTION EVENT: %s" % name)
+
+    if etype == ProtoOAExecutionType.ORDER_FILLED:
+        if hasattr(msg, "position") and msg.position:
+            pid = msg.position.positionId
+            # Amend SL/TP if we have a pending signal
+            if self._pending_signal:
+                self._amend_after_fill(pid, self._pending_signal)
+                self._pending_signal = None
+        self._reconcile()
+
+    elif etype == ProtoOAExecutionType.ORDER_REJECTED:
+        log(">>> ORDER REJECTED: %s" % getattr(msg, "errorCode", "?"))
+    elif etype == ProtoOAExecutionType.ORDER_CANCELLED:
+        log(">>> ORDER CANCELLED")
+
+    if hasattr(msg, "position") and msg.position and msg.position.positionStatus == ProtoOAPositionStatus.POSITION_STATUS_CLOSED:
+        pid = msg.position.positionId
+        if pid in self.positions:
+            del self.positions[pid]
+            self.tp1_done.discard(pid)
+            log(">>> POSITION CLOSED: id=%s" % pid)
+
+def _manage_positions(self):
+    for pid, pos in list(self.positions.items()):
         now_ms = int(time.time() * 1000)
         hours_open = (now_ms - pos["open_time"]) / (1000 * 3600)
-
+        
+        # Timeout
         if hours_open >= 18:
-            log(">>> TIMEOUT: Position open for %.1f hours. Closing..." % hours_open)
-            self._close_position(pos["id"], pos["volume"])
-            return
+            log(">>> TIMEOUT: position %s open %.1fh -> closing" % (pid, hours_open))
+            self._close_position(pid, pos["volume"])
+            continue
 
-        if pos["tp"] > 0 and pos["entry"] > 0:
-            risk = abs(pos["tp"] - pos["entry"]) / 4.0
-            if risk <= 0: return
-            
-            if pos["side"] == 1: # BUY
-                tp1 = pos["entry"] + (risk * 2)
-                if self.bid >= tp1 and abs(pos["sl"] - pos["entry"]) > 0.1:
-                    log(">>> TP1 HIT (BUY): Partial closing 50%% and moving SL to Breakeven")
-                    self._close_position(pos["id"], pos["volume"] // 2)
-                    self._amend_sl(pos["id"], pos["entry"], pos["tp"])
-                    
-            elif pos["side"] == 2: # SELL
-                tp1 = pos["entry"] - (risk * 2)
-                if self.ask <= tp1 and abs(pos["sl"] - pos["entry"]) > 0.1:
-                    log(">>> TP1 HIT (SELL): Partial closing 50%% and moving SL to Breakeven")
-                    self._close_position(pos["id"], pos["volume"] // 2)
-                    self._amend_sl(pos["id"], pos["entry"], pos["tp"])
+        # Partial close + BE
+        if pid in self.tp1_done or pos["tp"] <= 0 or pos["entry"] <= 0:
+            continue
+        risk = abs(pos["tp"] - pos["entry"]) / config.TP2_R
+        if risk <= 0: continue
 
-    def _close_position(self, position_id, volume):
-        if volume <= 0: return
-        req = ProtoOAClosePositionReq()
-        req.ctidTraderAccountId = self.account_id
-        req.positionId = position_id
-        req.volume = volume
-        self._send(self.gen, req, "close position", lambda m: log("Position closed successfully"))
+        if pos["side"] == ProtoOATradeSide.BUY:
+            tp1 = pos["entry"] + risk * config.TP1_R
+            if self.bid >= tp1 and abs(pos["sl"] - pos["entry"]) > 0.01:
+                half = (pos["volume"] // 2 // self.step_volume) * self.step_volume
+                if half >= self.min_volume:
+                    self._close_position(pid, half)
+                    self._amend_sl(pid, pos["entry"], pos["tp"])
+                else:
+                    self._amend_sl(pid, pos["entry"], pos["tp"])
+                self.tp1_done.add(pid)
+        elif pos["side"] == ProtoOATradeSide.SELL:
+            tp1 = pos["entry"] - risk * config.TP1_R
+            if self.ask <= tp1 and abs(pos["sl"] - pos["entry"]) > 0.01:
+                half = (pos["volume"] // 2 // self.step_volume) * self.step_volume
+                if half >= self.min_volume:
+                    self._close_position(pid, half)
+                    self._amend_sl(pid, pos["entry"], pos["tp"])
+                else:
+                    self._amend_sl(pid, pos["entry"], pos["tp"])
+                self.tp1_done.add(pid)
 
-    def _amend_sl(self, position_id, new_sl, current_tp):
-        req = ProtoOAAmendPositionSLTPReq()
-        req.ctidTraderAccountId = self.account_id
-        req.positionId = position_id
-        req.stopLoss = new_sl
-        req.takeProfit = current_tp
-        self._send(self.gen, req, "amend sl", lambda m: log("SL moved to Breakeven successfully"))
+def _close_position(self, position_id, volume):
+    if volume <= 0: return
+    req = ProtoOAClosePositionReq()
+    req.ctidTraderAccountId = self.account_id
+    req.positionId = position_id
+    req.volume = volume
+    self._send(self.gen, req, "close position", lambda m: log("Position closed"))
 
-    def send_market_order(self, signal_data):
-        if self.position is not None:
-            log("Trade blocked: Position already open")
-            return
+def _amend_sl(self, position_id, new_sl, current_tp):
+    req = ProtoOAAmendPositionSLTPReq()
+    req.ctidTraderAccountId = self.account_id
+    req.positionId = position_id
+    req.stopLoss = new_sl
+    req.takeProfit = current_tp
+    self._send(self.gen, req, "amend sl", lambda m: log("SL moved to BE"))
 
-        if self.balance <= 0:
-            log("Trade blocked: Balance not loaded yet")
-            return
+def _amend_after_fill(self, position_id, signal_data):
+    req = ProtoOAAmendPositionSLTPReq()
+    req.ctidTraderAccountId = self.account_id
+    req.positionId = position_id
+    req.stopLoss = signal_data["sl"]
+    req.takeProfit = signal_data["tp2"]
+    self._send(self.gen, req, "amend after fill",
+               lambda m: log("SL/TP amended successfully"),
+               on_error=lambda c, d: self._emergency_close(position_id))
 
-        risk_usd = self.balance * (config.RISK_PERCENT / 100.0)
-        sl_dist = abs(signal_data["entry"] - signal_data["sl"])
-        if sl_dist <= 0: return
+def _emergency_close(self, position_id):
+    log("EMERGENCY CLOSE: amendment failed for id=%s" % position_id)
+    pos = self.positions.get(position_id)
+    if pos:
+        self._close_position(position_id, pos["volume"])
 
-        # تم تعديل الحساب ليتوافق مع وسيط FxPro (minVol=100 يعني 0.01 لوت)
-        lots = risk_usd / (sl_dist * 100.0)
-        volume = int(round(lots * 10000))
+def send_market_order(self, signal_data):
+    if len(self.positions) >= config.MAX_OPEN_POSITIONS:
+        log("Trade blocked: max open positions")
+        return
+    if self.balance <= 0:
+        log("Trade blocked: balance not loaded")
+        return
 
-        if volume < self.min_volume:
-            log("WARNING: Calculated volume %d is below broker minimum %d. Using minimum." % (volume, self.min_volume))
-            volume = self.min_volume
-            
-        if self.step_volume > 1:
-            volume = (volume // self.step_volume) * self.step_volume
-            
-        if volume > self.max_volume:
-            volume = self.max_volume
+    spread = (self.ask - self.bid) / config.PIP if self.bid and self.ask else 999
+    ok, reason = self.risk.can_trade(self.balance, spread)
+    if not ok:
+        log("Trade blocked: %s" % reason)
+        return
 
-        log("CALCULATED VOLUME: %d (%.2f lots) for risk $%.2f" % (volume, volume/10000.0, risk_usd))
+    risk_usd = self.balance * (config.RISK_PERCENT / 100.0)
+    sl_dist = abs(signal_data["entry"] - signal_data["sl"])
+    
+    volume, ok, reason = calc_volume(risk_usd, sl_dist, self.balance, self.min_volume, self.step_volume, self.max_volume)
+    if not ok:
+        log("Trade skipped: %s" % reason)
+        return
 
-        req = ProtoOANewOrderReq()
-        req.ctidTraderAccountId = self.account_id
-        req.symbolId = self.symbol_id
-        req.orderType = ProtoOAOrderType.MARKET
-        req.tradeSide = ProtoOATradeSide.BUY if signal_data["signal"] == "BUY" else ProtoOATradeSide.SELL
-        req.volume = volume
-        
-        req.stopLoss = signal_data["sl"]
-        req.takeProfit = signal_data["tp2"]
-        
-        log("SENDING MARKET ORDER: %s %d (Server TP set to TP2)" % (signal_data["signal"], volume))
-        self._send(self.gen, req, "new order", lambda m: log("Order sent successfully"))
+    log("CALCULATED VOLUME: %d (%.2f lots) for risk $%.2f" % (volume, volume / 100.0, risk_usd))
 
-    def _heartbeat(self):
-        if self.stopped or not self.setup_done or self.client is None: return
-        try:
-            d = self.client.send(ProtoHeartbeatEvent())
-            if isinstance(d, defer.Deferred): d.addErrback(lambda f: None)
-        except Exception: pass
+    req = ProtoOANewOrderReq()
+    req.ctidTraderAccountId = self.account_id
+    req.symbolId = self.symbol_id
+    req.orderType = ProtoOAOrderType.MARKET
+    req.tradeSide = ProtoOATradeSide.BUY if signal_data["signal"] == "BUY" else ProtoOATradeSide.SELL
+    req.volume = volume
 
-    def _watchdog(self):
-        if self.stopped or self.client is None: return
-        now = time.time()
-        if not self.setup_done:
-            if now - self.setup_started > config.SETUP_TIMEOUT_SECONDS:
-                self._force_reconnect("setup timeout")
-            return
-        if is_market_closed(now): return
-        age = now - max(self.last_tick, self.sub_time)
-        if age > config.STALL_RECONNECT_SECONDS:
-            self._force_reconnect("feed stalled")
+    log("SENDING MARKET ORDER: %s %d" % (signal_data["signal"], volume))
+    self._pending_signal = signal_data
+    self._send(self.gen, req, "new order", lambda m: None)
+
+def _heartbeat(self):
+    if self.stopped or not self.setup_done or self.client is None: return
+    try:
+        d = self.client.send(ProtoHeartbeatEvent())
+        if isinstance(d, defer.Deferred): d.addErrback(lambda f: None)
+    except Exception: pass
+
+def _watchdog(self):
+    if self.stopped or self.client is None: return
+    now = time.time()
+    if not self.setup_done:
+        if now - self.setup_started > config.SETUP_TIMEOUT_SECONDS:
+            self._force_reconnect("setup timeout")
+        return
+    if is_market_closed(now): return
+    age = now - max(self.last_tick, self.sub_time)
+    if age > config.STALL_RECONNECT_SECONDS:
+        self._force_reconnect("feed stalled")
