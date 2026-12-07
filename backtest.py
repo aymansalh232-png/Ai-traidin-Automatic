@@ -46,9 +46,6 @@ def target_bars(tf, days):
     return int(days * BARS_PER_DAY[tf] * factor)
 
 
-# ======================================================================
-# Download (cTrader Demo)
-# ======================================================================
 def download(tfs, targets):
     from twisted.internet import reactor
     from ctrader_open_api import Client, EndPoints, Protobuf, TcpProtocol
@@ -60,9 +57,10 @@ def download(tfs, targets):
     cid = os.environ.get("CTRADER_CLIENT_ID", "").strip()
     secret = os.environ.get("CTRADER_CLIENT_SECRET", "").strip()
     token = os.environ.get("CTRADER_ACCESS_TOKEN", "").strip()
+    
     if not (cid and secret and token):
-    print("DEBUG INFO: CID length=%d, Secret length=%d, Token length=%d" % (len(cid), len(secret), len(token)))
-    raise RuntimeError("cTrader secrets missing! Check GitHub Secrets.")
+        print("DEBUG INFO: CID=%d, Secret=%d, Token=%d" % (len(cid), len(secret), len(token)))
+        raise RuntimeError("cTrader secrets missing! Check GitHub Secrets.")
 
     COUNT = 3000
     store = {tf: {} for tf in tfs}
@@ -227,9 +225,6 @@ def download(tfs, targets):
         if out[tf]: log("%s READY: %d candles" % (tf, len(out[tf])))
     return out
 
-# ======================================================================
-# Strategy loading
-# ======================================================================
 def load_strategy(spec):
     name, _, params = spec.partition(":")
     name = name.strip()
@@ -245,9 +240,6 @@ def load_strategy(spec):
         applied.append("%s=%s" % (k, getattr(mod, k)))
     return name, mod, applied
     
-# ======================================================================
-# Simulation
-# ======================================================================
 def simulate(mod, data, spread_pips, slip_pips):
     base = getattr(mod, "BASE_TF", "5M")
     needs = list(getattr(mod, "NEEDS", DEFAULT_NEEDS))
@@ -476,14 +468,12 @@ def main():
     days = {"1H": args.days_1h, "15M": args.days_15m, "5M": args.days_5m, "1M": args.days_1m}
     targets = {tf: target_bars(tf, days[tf]) for tf in needed}
 
-    # 1. Download Data
     data = download(needed, targets)
     for tf in needed:
-        save_csv("bt_data", tf, data[tf]) # Save for Artifacts
+        save_csv("bt_data", tf, data[tf])
 
     os.makedirs(args.out, exist_ok=True)
     
-    # 2. Run Simulation
     for spec in specs:
         name, mod, applied = load_strategy(spec)
         log("\nSTRATEGY: %s" % name)
