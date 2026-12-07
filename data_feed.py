@@ -9,7 +9,7 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAGetAccountListByAccessTokenReq, ProtoOAGetTrendbarsReq,
     ProtoOASubscribeSpotsReq, ProtoOASymbolsListReq,
     ProtoOATraderReq, ProtoOANewOrderReq, ProtoOAReconcileReq,
-    ProtoOASymbolByIdReq
+    ProtoOASymbolByIdReq, ProtoOAClosePositionReq, ProtoOAAmendPositionSLTPReq
 )
 from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAOrderType, ProtoOATradeSide
 
@@ -38,9 +38,10 @@ class CTraderFeed:
         self.symbol_id = None
         
         self.balance = 0.0
-        self.open_positions = 0
-        
-        # إعدادات اللوت الافتراضية (سيتم تحديثها من الوسيط)
+        self.position = None  # سنحفظ تفاصيل الصفقة المفتوحة هنا
+        self.last_manage_time = 0
+
+        # إعدادات اللوت الافتراضية
         self.min_volume = 1
         self.step_volume = 1
         self.max_volume = 10000
@@ -90,6 +91,7 @@ class CTraderFeed:
         self.setup_done = False
         self.wait_first_tick = False
         self.bid = self.ask = None
+        self.position = None
         self._stop_client()
 
         client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
@@ -197,13 +199,28 @@ class CTraderFeed:
         self.balance = message.trader.balance / 100.0
         log("ACCOUNT BALANCE: $%.2f" % self.balance)
         
+        # قراءة الصفقات المفتوحة عند إعادة التشغيل
         req = ProtoOAReconcileReq()
         req.ctidTraderAccountId = self.account_id
         self._send(self.gen, req, "reconcile", self._on_reconcile)
 
     def _on_reconcile(self, message):
-        self.open_positions = len(message.position)
-        log("OPEN POSITIONS: %d" % self.open_positions)
+        self.position = None
+        if len(message.position) > 0:
+            pos = message.position[0]
+            self.position = {
+                "id": pos.positionId,
+                "entry": pos.tradeData.entryPrice,
+                "volume": pos.tradeData.volume,
+                "side": pos.tradeData.tradeSide, # 1=BUY, 2=SELL
+                "sl": pos.stopLoss,
+                "tp": pos.takeProfit,
+                "open_time": pos.tradeData.openTimestamp
+            }
+            log("FOUND OPEN POSITION: ID=%s, Entry=%.2f, SL=%.2f, TP=%.2f, OpenTime=%d" % (
+                self.position["id"], self.position["entry"], self.position["sl"], self.position["tp"], self.position["open_time"]))
+        else:
+            log("OPEN POSITIONS: 0")
 
     def _on_symbols(self, message):
         wanted = config.SYMBOL_NAME.upper().replace("/", "")
@@ -227,7 +244,6 @@ class CTraderFeed:
             
         self.symbol_id = found
         
-        # الآن نطلب التفاصيل الكاملة للرمز لمعرفة حدود اللوت
         req = ProtoOASymbolByIdReq()
         req.ctidTraderAccountId = self.account_id
         req.symbolId.append(self.symbol_id)
@@ -333,21 +349,81 @@ class CTraderFeed:
             self.wait_first_tick = False
             log("LIVE PRICE: Bid=%.2f Ask=%.2f Spread=%.2f" % (self.bid, self.ask, (self.ask - self.bid)))
             self.on_ready()
+        
         self.on_tick(self.bid, self.ask, now)
+        
+        # إدارة الصفقة المفتوحة (يتم استدعاؤها كل 5 ثوانٍ لتجنب إرهاق السيرفر)
+        if self.position and (now - self.last_manage_time > 5):
+            self.last_manage_time = now
+            self._manage_position()
 
     def _on_execution(self, msg):
         if msg.executionType == 2: # ORDER_FILLED
-            self.open_positions += 1
             log(">>> TRADE OPENED: volume=%s @ %.2f" % (msg.order.volume, msg.order.executionPrice))
+            # جلب بيانات الصفقة الجديدة فوراً
+            req = ProtoOAReconcileReq()
+            req.ctidTraderAccountId = self.account_id
+            self._send(self.gen, req, "reconcile", self._on_reconcile)
         elif msg.executionType == 3: # ORDER_REJECTED
             log(">>> TRADE REJECTED: %s" % msg.errorCode)
         elif msg.executionType == 5: # POSITION_CLOSED
-            self.open_positions = max(0, self.open_positions - 1)
             log(">>> TRADE CLOSED")
+            self.position = None
+
+    def _manage_position(self):
+        """إدارة الصفقة: مراقبة الوقت (18 ساعة) ونقل الوقف (Breakeven)"""
+        pos = self.position
+        if not pos: return
+
+        now_ms = int(time.time() * 1000)
+        hours_open = (now_ms - pos["open_time"]) / (1000 * 3600)
+
+        # 1. مراقبة الوقت (إذا مرت 18 ساعة، أغلق الصفقة)
+        if hours_open >= 18:
+            log(">>> TIMEOUT: Position open for %.1f hours. Closing..." % hours_open)
+            self._close_position(pos["id"], pos["volume"])
+            return
+
+        # 2. مراقبة الهدف الأول (TP1) ونقل الوقف
+        # نستنتج مسافة الخطر R من خلال الهدف الثاني (TP2 = Entry + 4R)
+        if pos["tp"] > 0 and pos["entry"] > 0:
+            risk = abs(pos["tp"] - pos["entry"]) / 4.0
+            if risk <= 0: return
+            
+            if pos["side"] == 1: # BUY
+                tp1 = pos["entry"] + (risk * 2)
+                # إذا وصل السعر للهدف الأول ولم يتم نقل الوقف بعد
+                if self.bid >= tp1 and abs(pos["sl"] - pos["entry"]) > 0.1:
+                    log(">>> TP1 HIT (BUY): Partial closing 50%% and moving SL to Breakeven")
+                    self._close_position(pos["id"], pos["volume"] // 2)
+                    self._amend_sl(pos["id"], pos["entry"], pos["tp"])
+                    
+            elif pos["side"] == 2: # SELL
+                tp1 = pos["entry"] - (risk * 2)
+                if self.ask <= tp1 and abs(pos["sl"] - pos["entry"]) > 0.1:
+                    log(">>> TP1 HIT (SELL): Partial closing 50%% and moving SL to Breakeven")
+                    self._close_position(pos["id"], pos["volume"] // 2)
+                    self._amend_sl(pos["id"], pos["entry"], pos["tp"])
+
+    def _close_position(self, position_id, volume):
+        if volume <= 0: return
+        req = ProtoOAClosePositionReq()
+        req.ctidTraderAccountId = self.account_id
+        req.positionId = position_id
+        req.volume = volume
+        self._send(self.gen, req, "close position", lambda m: log("Position closed successfully"))
+
+    def _amend_sl(self, position_id, new_sl, current_tp):
+        req = ProtoOAAmendPositionSLTPReq()
+        req.ctidTraderAccountId = self.account_id
+        req.positionId = position_id
+        req.stopLoss = new_sl
+        req.takeProfit = current_tp
+        self._send(self.gen, req, "amend sl", lambda m: log("SL moved to Breakeven successfully"))
 
     def send_market_order(self, signal_data):
-        if self.open_positions >= config.MAX_OPEN_POSITIONS:
-            log("Trade blocked: Max open positions reached (%d)" % self.open_positions)
+        if self.position is not None:
+            log("Trade blocked: Position already open")
             return
 
         if self.balance <= 0:
@@ -358,11 +434,9 @@ class CTraderFeed:
         sl_dist = abs(signal_data["entry"] - signal_data["sl"])
         if sl_dist <= 0: return
 
-        # حساب الحجم: 1 لوت من الذهب يتحرك 100$ لكل 1$ حركة
         lots = risk_usd / (sl_dist * 100.0)
         volume = int(round(lots * 100)) 
 
-        # ضبط الحجم ليتوافق مع شروط الوسيط
         if volume < self.min_volume:
             log("WARNING: Calculated volume %d is below broker minimum %d. Using minimum." % (volume, self.min_volume))
             volume = self.min_volume
@@ -382,10 +456,12 @@ class CTraderFeed:
         req.tradeSide = ProtoOATradeSide.BUY if signal_data["signal"] == "BUY" else ProtoOATradeSide.SELL
         req.volume = volume
         
+        # هام جداً: نضع الوقف ونضع الهدف الثاني (TP2) في السيرفر.
+        # البوت سيتولى إغلاق النصف الأول ونقل الوقف بنفسه.
         req.stopLoss = signal_data["sl"]
-        req.takeProfit = signal_data["tp1"]
+        req.takeProfit = signal_data["tp2"]
         
-        log("SENDING MARKET ORDER: %s %d" % (signal_data["signal"], volume))
+        log("SENDING MARKET ORDER: %s %d (Server TP set to TP2)" % (signal_data["signal"], volume))
         self._send(self.gen, req, "new order", lambda m: log("Order sent successfully"))
 
     def _heartbeat(self):
