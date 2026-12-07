@@ -28,7 +28,6 @@ TP1_R = 2.0
 TP2_R = 4.0
 TP3_R = 6.0
 TREND_MIN_SEP_PCT = 0.05
-# -------------------------------
 
 def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
     return {
@@ -123,75 +122,73 @@ def analyze(snap, bid, ask):
         bull += 2; rb.append("Swept Low")
     elif sw_s:
         bear += 2; rs.append("Swept High")
-        
-# 6) RSI
-rsi_val = rsi([c["c"] for c in c5], RSI_PERIOD)
-if rsi_val:
-    if 52 < rsi_val < 72:
-        bull += 2; rb.append("RSI Bullish")
-    elif 28 < rsi_val < 48:
-        bear += 2; rs.append("RSI Bearish")
-    elif 48 <= rsi_val <= 52:
+
+    # 6) RSI
+    rsi_val = rsi([c["c"] for c in c5], RSI_PERIOD)
+    if rsi_val:
+        if 52 < rsi_val < 72:
+            bull += 2; rb.append("RSI Bullish")
+        elif 28 < rsi_val < 48:
+            bear += 2; rs.append("RSI Bearish")
+        elif 48 <= rsi_val <= 52:
+            bull += 1; bear += 1
+
+    # 7) ATR
+    atr_val = atr(c5, ATR_PERIOD)
+    if not atr_val or atr_val <= 0:
+        return _wait(["ATR not ready"], market, price, spread, bull, bear)
+    
+    avg_range = sum(c["h"] - c["l"] for c in c5[-100:]) / 100.0
+    if 0.5 * avg_range <= atr_val <= 2.5 * avg_range:
         bull += 1; bear += 1
 
-# 7) ATR
-atr_val = atr(c5, ATR_PERIOD)
-if not atr_val or atr_val <= 0:
-    return _wait(["ATR not ready"], market, price, spread, bull, bear)
+    # Decision
+    if bull > bear:
+        direction, score, reasons = "BUY", bull, rb
+    elif bear > bull:
+        direction, score, reasons = "SELL", bear, rs
+    else:
+        return _wait(["Tied"], market, price, spread, bull, bear)
 
-avg_range = sum(c["h"] - c["l"] for c in c5[-100:]) / 100.0
-if 0.5 * avg_range <= atr_val <= 2.5 * avg_range:
-    bull += 1; bear += 1
+    # --- فلتر الذهب الصارم (منع التداول ضد H1 و M15 معاً) ---
+    if direction == "BUY" and (h1_trend == "BEARISH" or m15_trend == "BEARISH"):
+        return _wait(["Blocked: BUY against H1/M15 BEARISH"], market, price, spread, bull, bear)
+    if direction == "SELL" and (h1_trend == "BULLISH" or m15_trend == "BULLISH"):
+        return _wait(["Blocked: SELL against H1/M15 BULLISH"], market, price, spread, bull, bear)
 
-# Decision
-if bull > bear:
-    direction, score, reasons = "BUY", bull, rb
-elif bear > bull:
-    direction, score, reasons = "SELL", bear, rs
-else:
-    return _wait(["Tied"], market, price, spread, bull, bear)
+    required = config.MIN_SIGNAL_SCORE
+    if score < required:
+        return _wait(["Score %d < %d" % (score, required)], market, price, spread, bull, bear, required)
 
-# --- فلتر الذهب الصارم (منع التداول ضد H1 و M15 معاً) ---
-if direction == "BUY" and (h1_trend == "BEARISH" or m15_trend == "BEARISH"):
-    return _wait(["Blocked: BUY against H1/M15 BEARISH"], market, price, spread, bull, bear)
-if direction == "SELL" and (h1_trend == "BULLISH" or m15_trend == "BULLISH"):
-    return _wait(["Blocked: SELL against H1/M15 BULLISH"], market, price, spread, bull, bear)
+    d = 1 if direction == "BUY" else -1
+    entry = ask if d == 1 else bid
 
-counter_trend = False # لم يعد هناك داعي لها لأننا نمنع التداول ضد الترند تماماً
+    if d == 1:
+        recent_low = swing_low(c5, 20) or (entry - config.MIN_SL_PIPS * config.PIP)
+        sl = min(recent_low - atr_val * ATR_SL_MULT, entry - config.MIN_SL_PIPS * config.PIP)
+        risk = entry - sl
+        if risk > config.MAX_SL_PIPS * config.PIP:
+            risk = config.MAX_SL_PIPS * config.PIP
+            sl = entry - risk
+    else:
+        recent_high = swing_high(c5, 20) or (entry + config.MIN_SL_PIPS * config.PIP)
+        sl = max(recent_high + atr_val * ATR_SL_MULT, entry + config.MIN_SL_PIPS * config.PIP)
+        risk = sl - entry
+        if risk > config.MAX_SL_PIPS * config.PIP:
+            risk = config.MAX_SL_PIPS * config.PIP
+            sl = entry + risk
 
-required = config.MIN_SIGNAL_SCORE
-if score < required:
-    return _wait(["Score %d < %d" % (score, required)], market, price, spread, bull, bear, required)
-
-d = 1 if direction == "BUY" else -1
-entry = ask if d == 1 else bid
-
-if d == 1:
-    recent_low = swing_low(c5, 20) or (entry - config.MIN_SL_PIPS * config.PIP)
-    sl = min(recent_low - atr_val * ATR_SL_MULT, entry - config.MIN_SL_PIPS * config.PIP)
-    risk = entry - sl
-    if risk > config.MAX_SL_PIPS * config.PIP:
-        risk = config.MAX_SL_PIPS * config.PIP
-        sl = entry - risk
-else:
-    recent_high = swing_high(c5, 20) or (entry + config.MIN_SL_PIPS * config.PIP)
-    sl = max(recent_high + atr_val * ATR_SL_MULT, entry + config.MIN_SL_PIPS * config.PIP)
-    risk = sl - entry
-    if risk > config.MAX_SL_PIPS * config.PIP:
-        risk = config.MAX_SL_PIPS * config.PIP
-        sl = entry + risk
-
-r = lambda x: round(x, config.DIGITS)
-return {
-    "signal": direction,
-    "price": price, "bid": bid, "ask": ask, "spread_pips": spread,
-    "entry": r(entry), "sl": r(sl),
-    "tp1": r(entry + d*risk*TP1_R), "tp2": r(entry + d*risk*TP2_R), "tp3": r(entry + d*risk*TP3_R),
-    "rr": TP1_R, "risk_pips": round(risk / config.PIP, 2),
-    "score": score, "raw_bull_score": bull, "raw_bear_score": bear,
-    "required_score": required, "direction_chosen": direction,
-    "confidence": min(10, max(1, int(round(score * 10.0 / 13.0)))),
-    "quality": "Aligned",
-    "setup": "Multi-engine %s" % direction, "entry_type": "Market",
-    "reasons": reasons, "market": market, "parts": [], "time": time.time(),
-        }
+    r = lambda x: round(x, config.DIGITS)
+    return {
+        "signal": direction,
+        "price": price, "bid": bid, "ask": ask, "spread_pips": spread,
+        "entry": r(entry), "sl": r(sl),
+        "tp1": r(entry + d*risk*TP1_R), "tp2": r(entry + d*risk*TP2_R), "tp3": r(entry + d*risk*TP3_R),
+        "rr": TP1_R, "risk_pips": round(risk / config.PIP, 2),
+        "score": score, "raw_bull_score": bull, "raw_bear_score": bear,
+        "required_score": required, "direction_chosen": direction,
+        "confidence": min(10, max(1, int(round(score * 10.0 / 13.0)))),
+        "quality": "Aligned",
+        "setup": "Multi-engine %s" % direction, "entry_type": "Market",
+        "reasons": reasons, "market": market, "parts": [], "time": time.time(),
+                                }
