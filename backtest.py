@@ -445,29 +445,6 @@ def main():
         trades, base, reasons, diag = simulate(mod, data, args.spread, args.slip, args.capital, args.risk_percent)
 
         full = stats(trades, base, args.risk_percent)
-
-log("\nDIAGNOSTICS:")
-log("  evaluations    : %d" % diag["evaluations"])
-log("  signals        : %d" % diag["signals"])
-log("  entered        : %d" % diag["entered"])
-log("  skipped (vol)  : %d" % diag["skipped_vol"])
-
-if reasons:
-    log("\nWHY NO TRADE (top 5):")
-    for text, cnt in reasons.most_common(5):
-        log("  %5.1f%%  %s" % (cnt / max(1, diag["evaluations"]) * 100, text))
-
-if full["n"] == 0:
-    log("  no trades")
-    continue
-    
-log("\nALL TRADES:")
-            
-        log("ALL TRADES:")
-        log("  trades: %d (%.1f per month) | win rate: %.1f%%" % (full["n"], full["per_month"], full["win_rate"]))
-        log("  profit factor: %.2f | avg R: %+.2f | total: %+.1f R" % (full["pf"], full["avg_r"], full["total_r"]))
-        log("  max drawdown: %.1f R | longest losing streak: %d" % (full["max_dd_r"], full["max_streak"]))
-        log("  with %.1f%% risk/trade: %+.1f%% return, max drawdown %.1f%%" % (args.risk_percent, full["ret_1pct"], full["dd_1pct"]))
         
         log("\nDIAGNOSTICS:")
         log("  evaluations    : %d" % diag["evaluations"])
@@ -479,6 +456,16 @@ log("\nALL TRADES:")
             log("\nWHY NO TRADE (top 5):")
             for text, cnt in reasons.most_common(5):
                 log("  %5.1f%%  %s" % (cnt / max(1, diag["evaluations"]) * 100, text))
+
+        if full["n"] == 0:
+            log("  no trades")
+            continue
+            
+        log("\nALL TRADES:")
+        log("  trades: %d (%.1f per month) | win rate: %.1f%%" % (full["n"], full["per_month"], full["win_rate"]))
+        log("  profit factor: %.2f | avg R: %+.2f | total: %+.1f R" % (full["pf"], full["avg_r"], full["total_r"]))
+        log("  max drawdown: %.1f R | longest losing streak: %d" % (full["max_dd_r"], full["max_streak"]))
+        log("  with %.1f%% risk/trade: %+.1f%% return, max drawdown %.1f%%" % (args.risk_percent, full["ret_1pct"], full["dd_1pct"]))
 
     return 0
 
