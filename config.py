@@ -13,6 +13,8 @@ POINT = 0.01
 DIGITS = 2
 MARKET_24_7 = False
 MAX_VALID_SPREAD = 10.0
+
+# Backtest defaults (required by backtest.py)
 BT_DEFAULT_SPREAD = 2.5
 BT_DEFAULT_SLIP = 0.5
 
@@ -56,7 +58,7 @@ TREND_MIN_SEP_PCT = 0.05
 
 # Zone validity
 ZONE_MAX_BARS_OLD = 30          # max bars since zone formed
-ZONE_MAX_ATR_DISTANCE = 1.0     # price must be within this * ATR of zone
+ZONE_MAX_ATR_DISTANCE = 2.5     # price must be within this * ATR of zone
 ZONE_REQUIRE_UNMITIGATED = True # price must not have closed through zone
 
 # Sweep recency
@@ -67,10 +69,10 @@ ATR_LOW_PERCENTILE = 20.0       # skip if ATR below this percentile of last 200 
 ATR_HIGH_PERCENTILE = 95.0      # skip if ATR above this percentile
 ATR_LOOKBACK_REGIME = 200
 
-# Session filter (UTC hours)
-SESSION_ENABLED = True
-SESSION_START_HOUR = 12         # London/NY overlap start
-SESSION_END_HOUR = 16           # London/NY overlap end
+# Session filter (UTC hours) — DISABLED for now
+SESSION_ENABLED = False
+SESSION_START_HOUR = 0
+SESSION_END_HOUR = 24
 
 # News blackout file
 NEWS_BLACKOUT_FILE = "news_blackout.json"
