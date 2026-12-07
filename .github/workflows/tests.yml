@@ -3,6 +3,7 @@ name: Tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -13,4 +14,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install pytest
-      - run: pytest tests/ -v
+      - name: Run tests
+        env:
+          PYTHONPATH: .
+        run: pytest -v
