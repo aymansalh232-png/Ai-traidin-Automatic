@@ -1,10 +1,9 @@
-"""Strategy with clear gates (Part 2). No additive score as main filter."""
+"""Strategy with 13-point scoring + valid FVG/OB detection. No gates."""
 import time
 import config
 from indicators import (
-    ema, atr, atr_series, rsi, swing_low, swing_high,
+    ema, atr, rsi, swing_low, swing_high,
     detect_trend, detect_fvg, detect_order_block, detect_liquidity_sweep,
-    price_in_zone, atr_percentile_rank,
 )
 
 BASE_TF = "5M"
@@ -18,24 +17,24 @@ EMA_FAST = 20
 EMA_SLOW = 50
 RSI_PERIOD = 14
 ATR_PERIOD = 14
+ATR_SL_MULT = 2.5
 FVG_LOOKBACK = 40
 OB_LOOKBACK = 40
 SWEEP_LOOKBACK = 40
 
 
-def _wait(reasons, market, price, spread, gate=None):
+def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
     return {
-        "signal": "WAIT", "reasons": reasons, "market": market,
-        "price": price, "spread_pips": spread, "gate": gate,
-        "entry": None, "sl": None, "tp1": None, "tp2": None,
-        "confidence": 0, "time": time.time(),
+        "signal": "WAIT", "reasons": reasons, "market": market, "price": price,
+        "spread_pips": spread, "score": 0, "raw_bull_score": bull,
+        "raw_bear_score": bear, "required_score": required,
+        "direction_chosen": "NEUTRAL", "confidence": 0, "time": time.time(),
     }
 
 
 def _sanitize(snap):
     base_arr = list(snap.get(BASE_TF) or [])
-    if not base_arr:
-        return None, None
+    if not base_arr: return None, None
     T = base_arr[-1]["t"] + config.TF_SECONDS[BASE_TF]
     clean = {}
     for tf in ("1M", "5M", "15M", "1H"):
@@ -48,10 +47,8 @@ def _sanitize(snap):
 def analyze(snap, bid, ask):
     spread = (ask - bid) / config.PIP
     price = (bid + ask) / 2.0
-
     clean, T = _sanitize(snap)
-    if clean is None:
-        return _wait(["No base candles"], [], price, spread)
+    if clean is None: return _wait(["No base candles"], [], price, spread)
     snap = clean
 
     c5 = snap.get("5M") or []
@@ -63,147 +60,99 @@ def analyze(snap, bid, ask):
     if spread > config.MAX_VALID_SPREAD:
         return _wait(["Spread too high (%.2f)" % spread], [], price, spread)
 
-    # --- Session filter (Part 2.5) ---
-    if config.SESSION_ENABLED:
-        hour = time.gmtime(T).tm_hour
-        if not (config.SESSION_START_HOUR <= hour < config.SESSION_END_HOUR):
-            return _wait(["Outside session (%02d UTC)" % hour], [], price, spread)
+    market = []
+    bull, bear = 0, 0
+    rb, rs = [], []
 
-    # --- ATR and regime filter (Part 2.4) ---
+    h1_trend, _ = detect_trend(c1h, EMA_FAST, EMA_SLOW, config.TREND_MIN_SEP_PCT)
+    market.append("H1: %s" % h1_trend)
+    if h1_trend == "BULLISH": bull += 2; rb.append("H1 BULLISH")
+    elif h1_trend == "BEARISH": bear += 2; rs.append("H1 BEARISH")
+    else: bull += 1; bear += 1
+
+    m15_trend, _ = detect_trend(c15, EMA_FAST, EMA_SLOW, config.TREND_MIN_SEP_PCT)
+    market.append("M15: %s" % m15_trend)
+    if m15_trend == "BULLISH": bull += 2; rb.append("M15 BULLISH")
+    elif m15_trend == "BEARISH": bear += 2; rs.append("M15 BEARISH")
+    else: bull += 1; bear += 1
+
+    # Valid FVG (recent + unmitigated)
+    fvg_b = detect_fvg(c15, "BUY", FVG_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
+    fvg_s = detect_fvg(c15, "SELL", FVG_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
+    if fvg_b: bull += 2; rb.append("Bullish FVG")
+    elif fvg_s: bear += 2; rs.append("Bearish FVG")
+
+    # Valid OB (recent + unmitigated)
+    ob_b = detect_order_block(c15, "BUY", OB_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
+    ob_s = detect_order_block(c15, "SELL", OB_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
+    if ob_b and (not ob_s or ob_b["index"] >= ob_s["index"]):
+        bull += 2; rb.append("Bullish OB")
+    elif ob_s: bear += 2; rs.append("Bearish OB")
+
+    # Recent sweep
+    sw_b = detect_liquidity_sweep(c15, "BUY", SWEEP_LOOKBACK, config.SWEEP_MAX_BARS_OLD)
+    sw_s = detect_liquidity_sweep(c15, "SELL", SWEEP_LOOKBACK, config.SWEEP_MAX_BARS_OLD)
+    if sw_b and (not sw_s or sw_b["index"] >= sw_s["index"]):
+        bull += 2; rb.append("Swept Low")
+    elif sw_s: bear += 2; rs.append("Swept High")
+
+    rsi_val = rsi([c["c"] for c in c5], RSI_PERIOD)
+    if rsi_val:
+        if 52 < rsi_val < 72: bull += 2; rb.append("RSI Bullish")
+        elif 28 < rsi_val < 48: bear += 2; rs.append("RSI Bearish")
+        elif 48 <= rsi_val <= 52: bull += 1; bear += 1
+
     atr_val = atr(c5, ATR_PERIOD)
     if not atr_val or atr_val <= 0:
-        return _wait(["ATR not ready"], [], price, spread)
+        return _wait(["ATR not ready"], market, price, spread, bull, bear)
+    
+    avg_range = sum(c["h"] - c["l"] for c in c5[-100:]) / 100.0
+    if 0.5 * avg_range <= atr_val <= 2.5 * avg_range:
+        bull += 1; bear += 1
 
-    atr_hist = atr_series(c5, ATR_PERIOD)
-    pct = atr_percentile_rank(atr_hist, atr_val, config.ATR_LOOKBACK_REGIME)
-    if pct is not None:
-        if pct < config.ATR_LOW_PERCENTILE:
-            return _wait(["ATR too low (dead market)"], [], price, spread, "regime")
-        if pct > config.ATR_HIGH_PERCENTILE:
-            return _wait(["ATR too high (news spike)"], [], price, spread, "regime")
+    if bull > bear: direction, score, reasons = "BUY", bull, rb
+    elif bear > bull: direction, score, reasons = "SELL", bear, rs
+    else: return _wait(["Tied"], market, price, spread, bull, bear)
 
-    market = []
-    # --- Gate A: H1 + M15 trend alignment ---
-    h1_trend, h1_info = detect_trend(c1h, EMA_FAST, EMA_SLOW, config.TREND_MIN_SEP_PCT)
-    m15_trend, m15_info = detect_trend(c15, EMA_FAST, EMA_SLOW, config.TREND_MIN_SEP_PCT)
-    market.append("H1: %s | %s" % (h1_trend, h1_info))
-    market.append("M15: %s | %s" % (m15_trend, m15_info))
+    # فلتر الترند: منع التداول ضد H1 فقط (كما في النسخة الرابحة)
+    if direction == "BUY" and h1_trend == "BEARISH":
+        return _wait(["Blocked: BUY against H1 BEARISH"], market, price, spread, bull, bear)
+    if direction == "SELL" and h1_trend == "BULLISH":
+        return _wait(["Blocked: SELL against H1 BULLISH"], market, price, spread, bull, bear)
 
-    if h1_trend == "NEUTRAL" or m15_trend == "NEUTRAL":
-        return _wait(["Trend not aligned (neutral)"], market, price, spread, "trend")
-    if h1_trend != m15_trend:
-        return _wait(["H1/M15 trend mismatch"], market, price, spread, "trend")
+    required = config.MIN_SIGNAL_SCORE
+    if score < required:
+        return _wait(["Score %d < %d" % (score, required)], market, price, spread, bull, bear, required)
 
-    direction = "BUY" if h1_trend == "BULLISH" else "SELL"
-
-    # --- Gate B: valid zone near price ---
-    fvg = detect_fvg(c15, direction, FVG_LOOKBACK, config.ZONE_MAX_BARS_OLD)
-    ob = detect_order_block(c15, direction, OB_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
-
-    # Choose the most recent valid zone
-    zone = None
-    zone_type = None
-    if fvg and ob:
-        if fvg["index"] >= ob["index"]:
-            zone, zone_type = fvg, "FVG"
-        else:
-            zone, zone_type = ob, "OB"
-    elif fvg:
-        zone, zone_type = fvg, "FVG"
-    elif ob:
-        zone, zone_type = ob, "OB"
-
-    if zone is None:
-        return _wait(["No valid FVG/OB near price"], market, price, spread, "zone")
-
-    if config.ZONE_REQUIRE_UNMITIGATED:
-        # Already enforced in detect_fvg/ob
-        pass
-
-    if not price_in_zone(price, zone, atr_val, config.ZONE_MAX_ATR_DISTANCE):
-        return _wait(["Price not near %s" % zone_type], market, price, spread, "zone")
-
-    market.append("%s: %.2f-%.2f (%.0f bars old)" % (
-        zone_type, zone["low"], zone["high"], zone.get("bars_old", 0)))
-
-    # --- Gate C: confirmation trigger on M5 ---
-    # Rejection candle or break of last minor structure
-    trigger = None
-    last = c5[-1]
-    if direction == "BUY":
-        # Bullish rejection: lower wick > body, close in upper half
-        body = abs(last["c"] - last["o"])
-        lower_wick = min(last["o"], last["c"]) - last["l"]
-        if body > 0 and lower_wick > body and last["c"] > last["o"]:
-            trigger = "bullish_rejection"
-        # Break of last minor high
-        if len(c5) >= 6:
-            minor_high = max(c["h"] for c in c5[-6:-1])
-            if last["c"] > minor_high:
-                trigger = "break_minor_high"
-    else:
-        body = abs(last["c"] - last["o"])
-        upper_wick = last["h"] - max(last["o"], last["c"])
-        if body > 0 and upper_wick > body and last["c"] < last["o"]:
-            trigger = "bearish_rejection"
-        if len(c5) >= 6:
-            minor_low = min(c["l"] for c in c5[-6:-1])
-            if last["c"] < minor_low:
-                trigger = "break_minor_low"
-
-    if trigger is None:
-        return _wait(["No M5 confirmation trigger"], market, price, spread, "trigger")
-
-    market.append("Trigger: %s" % trigger)
-
-    # --- Optional: Liquidity sweep as extra confirmation (not required) ---
-    sweep = detect_liquidity_sweep(c15, direction, SWEEP_LOOKBACK, config.SWEEP_MAX_BARS_OLD)
-    if sweep:
-        market.append("Sweep: level=%.2f (%.0f bars old)" % (sweep["level"], sweep.get("bars_old", 0)))
-
-    # --- SL from structure ---
     d = 1 if direction == "BUY" else -1
     entry = ask if d == 1 else bid
 
     if d == 1:
-        # Beyond the sweep low or zone low
-        struct_low = swing_low(c5, 20) or zone["low"]
-        if sweep:
-            struct_low = min(struct_low, sweep["level"])
-        sl = min(struct_low - atr_val * 0.5, entry - config.MIN_SL_PIPS * config.PIP)
+        recent_low = swing_low(c5, 20) or (entry - config.MIN_SL_PIPS * config.PIP)
+        sl = min(recent_low - atr_val * ATR_SL_MULT, entry - config.MIN_SL_PIPS * config.PIP)
         risk = entry - sl
-        if config.MAX_SL_PIPS > 0 and risk > config.MAX_SL_PIPS * config.PIP:
+        if risk > config.MAX_SL_PIPS * config.PIP:
             risk = config.MAX_SL_PIPS * config.PIP
             sl = entry - risk
     else:
-        struct_high = swing_high(c5, 20) or zone["high"]
-        if sweep:
-            struct_high = max(struct_high, sweep["level"])
-        sl = max(struct_high + atr_val * 0.5, entry + config.MIN_SL_PIPS * config.PIP)
+        recent_high = swing_high(c5, 20) or (entry + config.MIN_SL_PIPS * config.PIP)
+        sl = max(recent_high + atr_val * ATR_SL_MULT, entry + config.MIN_SL_PIPS * config.PIP)
         risk = sl - entry
-        if config.MAX_SL_PIPS > 0 and risk > config.MAX_SL_PIPS * config.PIP:
+        if risk > config.MAX_SL_PIPS * config.PIP:
             risk = config.MAX_SL_PIPS * config.PIP
             sl = entry + risk
 
-    tp1 = entry + d * risk * config.TP1_R
-    tp2 = entry + d * risk * config.TP2_R
-
-    reasons = list(market)
-    reasons.append("Gate: trend=%s zone=%s trigger=%s" % (h1_trend, zone_type, trigger))
-
     r = lambda x: round(x, config.DIGITS)
     return {
-        "signal": direction,
-        "price": price, "bid": bid, "ask": ask, "spread_pips": spread,
+        "signal": direction, "price": price, "bid": bid, "ask": ask, "spread_pips": spread,
         "entry": r(entry), "sl": r(sl),
-        "tp1": r(tp1), "tp2": r(tp2),
+        "tp1": r(entry + d * risk * config.TP1_R),
+        "tp2": r(entry + d * risk * config.TP2_R),
         "risk_pips": round(risk / config.PIP, 2),
-        "confidence": 8,
-        "quality": "A+",
-        "setup": "Multi-engine %s" % direction,
-        "entry_type": config.ENTRY_MODE,
-        "reasons": reasons,
-        "market": market,
-        "parts": [],
-        "time": time.time(),
+        "score": score, "raw_bull_score": bull, "raw_bear_score": bear,
+        "required_score": required, "direction_chosen": direction,
+        "confidence": min(10, max(1, int(round(score * 10.0 / 13.0)))),
+        "quality": "Aligned" if h1_trend != "NEUTRAL" else "Counter-trend",
+        "setup": "Multi-engine %s" % direction, "entry_type": "MARKET",
+        "reasons": reasons, "market": market, "parts": [], "time": time.time(),
     }
