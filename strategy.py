@@ -24,12 +24,12 @@ FVG_LOOKBACK = 40
 OB_LOOKBACK = 40
 SWEEP_LOOKBACK = 40
 
-# --- التعديلات الجديدة ---
+# --- التعديلات ---
 TP1_R = 2.0
 TP2_R = 4.0
 TP3_R = 6.0
 TREND_MIN_SEP_PCT = 0.10
-# -----------------------
+# -----------------
 
 def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
     return {
@@ -179,7 +179,7 @@ def analyze(snap, bid, ask):
     else:
         return _wait(["Bull and bear tied (%d / %d)" % (bull, bear)], market, price, spread, bull, bear)
 
-    # فلتر الترند المزدوج الجديد
+    # فلتر الترند المزدوج
     counter_trend = False
     if direction == "BUY":
         if h1_trend == "BEARISH" or m15_trend == "BEARISH":
@@ -248,4 +248,4 @@ def analyze(snap, bid, ask):
         "market": market,
         "parts": [],
         "time": time.time(),
-        }
+            }
