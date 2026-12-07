@@ -109,12 +109,20 @@ def analyze(snap, bid, ask):
     elif bear > bull: direction, score, reasons = "SELL", bear, rs
     else: return _wait(["Tied"], market, price, spread, bull, bear)
 
-    counter_trend = (direction == "BUY" and (h1_trend == "BEARISH" or m15_trend == "BEARISH")) or \
-                    (direction == "SELL" and (h1_trend == "BULLISH" or m15_trend == "BULLISH"))
+    # فلتر الذهب الصارم: لا تداول أبداً ضد اتجاه الساعة H1
+if direction == "BUY" and h1_trend == "BEARISH":
+    return _wait(["Blocked: BUY against H1 BEARISH"], market, price, spread, bull, bear)
+if direction == "SELL" and h1_trend == "BULLISH":
+    return _wait(["Blocked: SELL against H1 BULLISH"], market, price, spread, bull, bear)
+
+counter_trend = (direction == "BUY" and m15_trend == "BEARISH") or \
+                (direction == "SELL" and m15_trend == "BULLISH")
+
+required = config.MIN_SIGNAL_SCORE + (config.COUNTER_TREND_EXTRA_SCORE if counter_trend else 0)
+if score < required:
+    return _wait(["Score %d < %d" % (score, required)], market, price, spread, bull, bear, required)
     
-    required = config.MIN_SIGNAL_SCORE + (config.COUNTER_TREND_EXTRA_SCORE if counter_trend else 0)
-    if score < required:
-        return _wait(["Score %d < %d" % (score, required)], market, price, spread, bull, bear, required)
+    
 
     d = 1 if direction == "BUY" else -1
     entry = ask if d == 1 else bid
