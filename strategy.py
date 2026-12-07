@@ -12,7 +12,7 @@ NEEDS = ["5M", "15M", "1H"]
 SNAP_BARS = {"5M": 220, "15M": 220, "1H": 220}
 WARMUP = 2600
 EVAL_STEP = 1
-MAX_HOLD_BARS = 288
+MAX_HOLD_BARS = 144  # 12 ساعة كحد أقصى للصفقة بدلاً من 24
 
 # ---- strategy parameters (overridable from backtest.py) ----
 EMA_FAST = 20
@@ -24,10 +24,10 @@ FVG_LOOKBACK = 40
 OB_LOOKBACK = 40
 SWEEP_LOOKBACK = 40
 
-# --- الأهداف الجديدة ---
-TP1_R = 3.0
-TP2_R = 6.0
-TP3_R = 9.0
+# --- إعدادات النسخة الذهبية ---
+TP1_R = 2.0
+TP2_R = 4.0
+TP3_R = 6.0
 TREND_MIN_SEP_PCT = 0.05
 # ---------------------
 
@@ -179,12 +179,14 @@ def analyze(snap, bid, ask):
     else:
         return _wait(["Bull and bear tied (%d / %d)" % (bull, bear)], market, price, spread, bull, bear)
 
-    # فلتر الترند (H1 فقط)
+    # فلتر الترند (H1 و M15 معاً لتصفية الصفقات العكسية)
     counter_trend = False
-    if direction == "BUY" and h1_trend == "BEARISH":
-        counter_trend = True
-    elif direction == "SELL" and h1_trend == "BULLISH":
-        counter_trend = True
+    if direction == "BUY":
+        if h1_trend == "BEARISH" or m15_trend == "BEARISH":
+            counter_trend = True
+    elif direction == "SELL":
+        if h1_trend == "BULLISH" or m15_trend == "BULLISH":
+            counter_trend = True
 
     required = config.MIN_SIGNAL_SCORE + (config.COUNTER_TREND_EXTRA_SCORE if counter_trend else 0)
 
@@ -223,8 +225,8 @@ def analyze(snap, bid, ask):
     reasons.append("SL = %.2f %s (risk %.2f %s), TP1=%.2f TP2=%.2f TP3=%.2f"
                    % (risk, config.UNIT, risk, config.UNIT, tp1, tp2, tp3))
 
-    quality = "H1 aligned" if (direction == "BUY" and h1_trend == "BULLISH") or \
-                            (direction == "SELL" and h1_trend == "BEARISH") else "counter-trend"
+    quality = "H1/M15 aligned" if (direction == "BUY" and h1_trend == "BULLISH") or \
+                                  (direction == "SELL" and h1_trend == "BEARISH") else "counter-trend"
 
     r = lambda x: round(x, config.DIGITS)
     return {
