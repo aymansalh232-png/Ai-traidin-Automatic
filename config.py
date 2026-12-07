@@ -90,10 +90,10 @@ MAX_TRADES_PER_DAY = 5
 MAX_CONSECUTIVE_LOSSES = 3      # halt after N consecutive losses
 
 # SL/TP
-MIN_SL_PIPS = 0.0               # 0 = disabled (use structure only)
-MAX_SL_PIPS = 100.0             # cap
-TP1_R = 1.5                     # partial 50% + breakeven
-TP2_R = 3.0                     # final target (or ATR trailing)
+MIN_SL_PIPS = 40.0               # 0 = disabled (use structure only)
+MAX_SL_PIPS = 70.0            # cap
+TP1_R = 2.0                   # partial 50% + breakeven
+TP2_R = 4.0                    # final target (or ATR trailing)
 USE_ATR_TRAILING = False        # if True, use ATR trailing instead of TP2
 ATR_TRAILING_MULT = 1.5
 
