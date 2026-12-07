@@ -1,113 +1,44 @@
-name: AYMAN TRADER BTC - Backtest
+name: AymanTrader Gold Backtest
 
 on:
   workflow_dispatch:
-    inputs:
-      capital:
-        description: "Starting simulated balance (cash units)"
-        required: true
-        default: "1000"
-        type: string
-      risk_percent:
-        description: "Risk percentage per trade"
-        required: true
-        default: "0.5"
-        type: string
-      spread:
-        description: "Full spread in BTC price units (set a realistic broker value)"
-        required: true
-        default: "0"
-        type: string
-      slippage:
-        description: "Adverse slippage in BTC price units per side"
-        required: true
-        default: "0"
-        type: string
-      commission:
-        description: "Cash commission per side per trade"
-        required: true
-        default: "0"
-        type: string
-
-permissions:
-  contents: read
 
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 350
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
+          python-version: '3.11'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Download latest 30 days from cTrader
+      - name: Run Backtest (Downloads Gold from cTrader)
         env:
           CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID }}
           CTRADER_CLIENT_SECRET: ${{ secrets.CTRADER_CLIENT_SECRET }}
           CTRADER_ACCESS_TOKEN: ${{ secrets.CTRADER_ACCESS_TOKEN }}
-          CTRADER_ACCOUNT_ID: ${{ secrets.CTRADER_ACCOUNT_ID }}
-          CTRADER_SYMBOL_ID: ${{ secrets.CTRADER_SYMBOL_ID }}
-        run: |
-          python data_feed.py
-
-      - name: Validate downloaded data
-        run: |
-          python data_validator.py
-
-      - name: Run historical backtest
         run: |
           python backtest.py \
-            --capital "${{ inputs.capital }}" \
-            --risk-percent "${{ inputs.risk_percent }}" \
-            --spread "${{ inputs.spread }}" \
-            --slippage "${{ inputs.slippage }}" \
-            --commission "${{ inputs.commission }}" \
-            --output backtest_results
+            --capital 1000 \
+            --risk-percent 0.5 \
+            --spread 2.5 \
+            --slippage 0.5 \
+            --commission 0 \
+            --output backtest_results \
+            --strategies strategy
 
-      - name: Upload backtest and data reports
+      - name: Upload Results and Data
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AYMAN-BTC-Backtest-Results
+          name: gold-backtest-results
           path: |
             backtest_results/
-            data/validation_report.csv
-            data/BITCOIN_M1.csv
-            data/BITCOIN_M5.csv
-            data/BITCOIN_M15.csv
-            data/BITCOIN_H1.csv
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Add run summary
-        if: always()
-        run: |
-          echo "## AYMAN TRADER BTC - Backtest" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          if [ -f backtest_results/summary.csv ]; then
-            echo "### Backtest Summary" >> "$GITHUB_STEP_SUMMARY"
-            echo '```csv' >> "$GITHUB_STEP_SUMMARY"
-            cat backtest_results/summary.csv >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "Backtest summary was not generated. Check the failed step logs." >> "$GITHUB_STEP_SUMMARY"
-          fi
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          if [ -f data/validation_report.csv ]; then
-            echo "### Data Validation" >> "$GITHUB_STEP_SUMMARY"
-            echo '```csv' >> "$GITHUB_STEP_SUMMARY"
-            cat data/validation_report.csv >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-          fi
+            bt_data/
