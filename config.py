@@ -1,20 +1,20 @@
 import os
 
 # ------------------------------------------------------------------
-# Symbol
+# Symbol (Gold XAU/USD)
 # ------------------------------------------------------------------
-SYMBOL_NAME = "BITCOIN"
-SYMBOL_LABEL = "BTC/USD"
+SYMBOL_NAME = "XAUUSD"
+SYMBOL_LABEL = "XAU/USD"
 SYMBOL_ID_FALLBACK = None
 PRICE_SCALE = 100000.0
-PIP = 1.0
+PIP = 1.0                       # 1 pip = 1 USD for Gold
 UNIT = "USD"
 POINT = 0.01
 DIGITS = 2
-MARKET_24_7 = True
-MAX_VALID_SPREAD = 500.0
-BT_DEFAULT_SPREAD = 15.0
-BT_DEFAULT_SLIP = 2.0
+MARKET_24_7 = False             # Gold closes on weekends
+MAX_VALID_SPREAD = 10.0
+BT_DEFAULT_SPREAD = 2.5
+BT_DEFAULT_SLIP = 0.5
 
 # ------------------------------------------------------------------
 # Timeframes
@@ -34,7 +34,7 @@ HISTORY_LOOKBACK_HOURS = {
 }
 
 # ------------------------------------------------------------------
-# Connection
+# Connection / Runtime
 # ------------------------------------------------------------------
 REQUEST_TIMEOUT_SECONDS = 20
 SETUP_TIMEOUT_SECONDS = 150
@@ -42,10 +42,6 @@ HEARTBEAT_SECONDS = 10
 STALL_RECONNECT_SECONDS = 300
 MIN_SECONDS_BETWEEN_RECONNECTS = 30
 RECONNECT_DELAY_SECONDS = 3
-
-# ------------------------------------------------------------------
-# Runtime
-# ------------------------------------------------------------------
 ANALYSIS_INTERVAL_SECONDS = 300
 ANALYSIS_DELAY_AFTER_CLOSE = 3
 STALE_PRICE_SECONDS = 120
@@ -53,16 +49,16 @@ STATUS_LOG_SECONDS = 60
 MAX_RUNTIME_SECONDS = 340 * 60
 
 # ------------------------------------------------------------------
-# Strategy thresholds
+# Strategy thresholds (Gold specific)
 # ------------------------------------------------------------------
-MAX_SPREAD_PIPS = 50.0
-GOOD_SPREAD_PIPS = 15.0
-MIN_SIGNAL_SCORE = 10
+MAX_SPREAD_PIPS = 5.0
+GOOD_SPREAD_PIPS = 2.0
+MIN_SIGNAL_SCORE = 9
 COUNTER_TREND_EXTRA_SCORE = 2
-MIN_SL_PIPS = 200.0
-MAX_SL_PIPS = 400.0
+MIN_SL_PIPS = 5.0
+MAX_SL_PIPS = 25.0
 MIN_FIRST_TARGET_R = 1.5
-EQUAL_LEVEL_TOL_PIPS = 0.8
+EQUAL_LEVEL_TOL_PIPS = 0.10
 
 # ------------------------------------------------------------------
 # Telegram
@@ -70,6 +66,6 @@ EQUAL_LEVEL_TOL_PIPS = 0.8
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 SIGNAL_TTL_MINUTES = 90
-UPDATE_SL_PIPS = 200.0
-UPDATE_TP_PIPS = 200.0
-UPDATE_ENTRY_PIPS = 300.0
+UPDATE_SL_PIPS = 5.0
+UPDATE_TP_PIPS = 5.0
+UPDATE_ENTRY_PIPS = 5.0
