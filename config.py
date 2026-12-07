@@ -13,6 +13,8 @@ POINT = 0.01
 DIGITS = 2
 MARKET_24_7 = False
 MAX_VALID_SPREAD = 10.0
+BT_DEFAULT_SPREAD = 2.5
+BT_DEFAULT_SLIP = 0.5
 
 # ------------------------------------------------------------------
 # Timeframes
