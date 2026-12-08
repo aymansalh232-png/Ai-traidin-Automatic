@@ -1,4 +1,4 @@
-name: AymanTrader Gold Backtest
+name: Backtest Ayman Trader Gold
 
 on:
   workflow_dispatch:
@@ -9,15 +9,18 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-      - name: Run Backtest
+
+      - name: Run backtest
         env:
           CTRADER_CLIENT_ID: ${{ secrets.CTRADER_CLIENT_ID }}
           CTRADER_CLIENT_SECRET: ${{ secrets.CTRADER_CLIENT_SECRET }}
@@ -27,10 +30,11 @@ jobs:
             --capital 10000 \
             --risk-percent 1.0 \
             --spread 0.4 \
-            --slippage 0.1 \
+            --slip 0.1 \
+            --split \
             --out bt_out
-      
-      - name: Upload Results
+
+      - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -38,3 +42,4 @@ jobs:
           path: |
             bt_out/
             bt_data/
+            
