@@ -43,6 +43,17 @@ def save_csv(directory, tf, bars):
             w.writerow([b["t"], "%.5f" % b["o"], "%.5f" % b["h"], "%.5f" % b["l"], "%.5f" % b["c"]])
 
 
+def load_csv(directory, tf):
+    path = os.path.join(directory, "%s.csv" % tf)
+    if not os.path.exists(path): return None
+    bars = []
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            bars.append({"t": int(float(row["t"])), "o": float(row["o"]), "h": float(row["h"]),
+                         "l": float(row["l"]), "c": float(row["c"])})
+    return bars
+
+
 def target_bars(tf, days):
     factor = 1.0 if config.MARKET_24_7 else 5.0 / 7.0
     return int(days * BARS_PER_DAY[tf] * factor)
@@ -416,6 +427,8 @@ def main():
     ap.add_argument("--capital", type=float, default=10000.0)
     ap.add_argument("--risk-percent", type=float, default=1.0)
     ap.add_argument("--out", "--output", default="bt_out", dest="out")
+    ap.add_argument("--cached", action="store_true",
+                    help="reuse candles saved in bt_data/ (same data for every run)")
     args = ap.parse_args()
 
     log("==========================================")
@@ -432,16 +445,25 @@ def main():
     days = {"1H": args.days_1h, "15M": args.days_15m, "5M": args.days_5m, "1M": args.days_1m}
     targets = {tf: target_bars(tf, days[tf]) for tf in needed}
 
-    data = download(needed, targets)
-    
-    for tf in needed:
-        save_csv("bt_data", tf, data[tf])
+    data = None
+    if args.cached:
+        cached = {tf: load_csv("bt_data", tf) for tf in needed}
+        if all(cached.values()):
+            data = cached
+            log("USING CACHED DATA from bt_data/")
+        else:
+            log("cache incomplete, downloading...")
+    if data is None:
+        data = download(needed, targets)
+        for tf in needed:
+            save_csv("bt_data", tf, data[tf])
 
     os.makedirs(args.out, exist_ok=True)
 
     for spec in specs:
         name, mod, applied = load_strategy(spec)
         log("\nSTRATEGY: %s" % name)
+        log("  spread=%.2f slip=%.2f risk=%.1f%%" % (args.spread, args.slip, args.risk_percent))
         trades, base, reasons, diag = simulate(mod, data, args.spread, args.slip, args.capital, args.risk_percent)
 
         full = stats(trades, base, args.risk_percent)
@@ -474,3 +496,4 @@ if __name__ == "__main__":
     except SystemExit: raise
     except Exception as e:
         import traceback; log("ERROR: %s" % e); log(traceback.format_exc()); sys.exit(1)
+            
