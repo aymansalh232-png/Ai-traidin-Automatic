@@ -15,8 +15,8 @@ MARKET_24_7 = False
 MAX_VALID_SPREAD = 10.0
 
 # Backtest defaults (required by backtest.py)
-BT_DEFAULT_SPREAD = 0.4 
-BT_DEFAULT_SLIP = 0.1
+BT_DEFAULT_SPREAD = 2.5
+BT_DEFAULT_SLIP = 0.5
 
 # ------------------------------------------------------------------
 # Timeframes
