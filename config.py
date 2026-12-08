@@ -57,7 +57,7 @@ MAX_RUNTIME_SECONDS = 340 * 60
 TREND_MIN_SEP_PCT = 0.05
 
 # Score thresholds (needed for 13-point scoring system)
-MIN_SIGNAL_SCORE = 9
+MIN_SIGNAL_SCORE = 10
 COUNTER_TREND_EXTRA_SCORE = 2
 
 # Zone validity
