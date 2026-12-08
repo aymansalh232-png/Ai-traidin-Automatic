@@ -1,26 +1,49 @@
-"""Strategy with 13-point scoring + H1/M15 double trend filter."""
+"""Pullback strategy: H1 sets bias (filter), M15 unmitigated zone at price, M5 trigger.
+
+Score (max 10): FVG 2 + OB 2 + Sweep 2 + M5 trigger 2 + M15 aligned 1 + RSI 1.
+A zone at price (FVG or OB) is mandatory. Trades only in H1 direction.
+"""
 import time
 import config
 from indicators import (
-    ema, atr, rsi, swing_low, swing_high,
-    detect_trend, detect_fvg, detect_order_block, detect_liquidity_sweep,
+    ema, atr, atr_series, percentile_rank, rsi, swing_low, swing_high,
+    detect_trend, detect_fvg, detect_order_block, detect_liquidity_sweep, zone_near,
 )
+
+
+def _cfg(name, default):
+    return getattr(config, name, default)
+
 
 BASE_TF = "5M"
 NEEDS = ["5M", "15M", "1H"]
 SNAP_BARS = {"5M": 220, "15M": 220, "1H": 220}
 WARMUP = 2600
 EVAL_STEP = 1
-MAX_HOLD_BARS = 216  # 18 hours
+MAX_HOLD_BARS = 216  # unchanged on purpose: test 96 separately, one change at a time
 
 EMA_FAST = 20
 EMA_SLOW = 50
 RSI_PERIOD = 14
 ATR_PERIOD = 14
-ATR_SL_MULT = 2.5
 FVG_LOOKBACK = 40
 OB_LOOKBACK = 40
 SWEEP_LOOKBACK = 40
+
+# New knobs (override in config.py if you like)
+MAX_SCORE = 10
+REQUIRED_SCORE = _cfg("STRAT_MIN_SCORE", 6)
+ZONE_NEAR_ATR = _cfg("ZONE_NEAR_ATR", 0.5)        # in units of M15 ATR
+SL_BUFFER_ATR = _cfg("SL_BUFFER_ATR", 0.5)        # in units of M5 ATR, behind the structure
+SL_SWING_BARS = _cfg("SL_SWING_BARS", 12)         # M5 bars for the swing extreme
+
+# Already in your config, previously unused
+ZONE_MAX_BARS_OLD = _cfg("ZONE_MAX_BARS_OLD", 30)
+ZONE_REQUIRE_UNMITIGATED = _cfg("ZONE_REQUIRE_UNMITIGATED", True)
+SWEEP_MAX_BARS_OLD = _cfg("SWEEP_MAX_BARS_OLD", 5)
+ATR_LOW_PCT = _cfg("ATR_LOW_PERCENTILE", 20.0)
+ATR_HIGH_PCT = _cfg("ATR_HIGH_PERCENTILE", 95.0)
+ATR_REGIME_BARS = _cfg("ATR_LOOKBACK_REGIME", 200)
 
 
 def _wait(reasons, market, price, spread, bull=0, bear=0, required=0):
@@ -60,82 +83,103 @@ def analyze(snap, bid, ask):
     if spread > config.MAX_VALID_SPREAD:
         return _wait(["Spread too high (%.2f)" % spread], [], price, spread)
 
-    market = []
-    bull, bear = 0, 0
-    rb, rs = [], []
+    # --- session filter (uses simulated time T, works in backtest and live) ---
+    hour = int(T // 3600) % 24
+    if _cfg("SESSION_ENABLED", False):
+        if not (_cfg("SESSION_START_HOUR", 0) <= hour < _cfg("SESSION_END_HOUR", 24)):
+            return _wait(["Outside session"], [], price, spread)
 
+    market = []
+
+    # --- H1 = bias filter (cheap, so it goes first) ---
     h1_trend, _ = detect_trend(c1h, EMA_FAST, EMA_SLOW, config.TREND_MIN_SEP_PCT)
     market.append("H1: %s" % h1_trend)
-    if h1_trend == "BULLISH": bull += 2; rb.append("H1 BULLISH")
-    elif h1_trend == "BEARISH": bear += 2; rs.append("H1 BEARISH")
-    else: bull += 1; bear += 1
+    if h1_trend == "NEUTRAL":
+        return _wait(["H1 neutral"], market, price, spread)
+    direction = "BUY" if h1_trend == "BULLISH" else "SELL"
+    d = 1 if direction == "BUY" else -1
 
     m15_trend, _ = detect_trend(c15, EMA_FAST, EMA_SLOW, config.TREND_MIN_SEP_PCT)
     market.append("M15: %s" % m15_trend)
-    if m15_trend == "BULLISH": bull += 2; rb.append("M15 BULLISH")
-    elif m15_trend == "BEARISH": bear += 2; rs.append("M15 BEARISH")
-    else: bull += 1; bear += 1
 
-    fvg_b = detect_fvg(c15, "BUY", FVG_LOOKBACK)
-    fvg_s = detect_fvg(c15, "SELL", FVG_LOOKBACK)
-    if fvg_b: bull += 2; rb.append("Bullish FVG")
-    elif fvg_s: bear += 2; rs.append("Bearish FVG")
+    # --- volatility regime (percentile of M5 ATR) ---
+    series = atr_series(c5, ATR_PERIOD)
+    atr5 = series[-1] if series else None
+    atr15 = atr(c15, ATR_PERIOD)
+    if not atr5 or atr5 <= 0 or not atr15 or atr15 <= 0:
+        return _wait(["ATR not ready"], market, price, spread)
+    rank = percentile_rank(series[-ATR_REGIME_BARS:], atr5)
+    if rank < ATR_LOW_PCT or rank > ATR_HIGH_PCT:
+        return _wait(["ATR regime out of range"], market, price, spread)
 
-    ob_b = detect_order_block(c15, "BUY", OB_LOOKBACK)
-    ob_s = detect_order_block(c15, "SELL", OB_LOOKBACK)
-    if ob_b and (not ob_s or ob_b["index"] >= ob_s["index"]): bull += 2; rb.append("Bullish OB")
-    elif ob_s: bear += 2; rs.append("Bearish OB")
+    # --- M15 zones: recent, unmitigated, and price must be at them ---
+    tol = ZONE_NEAR_ATR * atr15
+    fvg = detect_fvg(c15, direction, FVG_LOOKBACK, max_bars_old=ZONE_MAX_BARS_OLD,
+                     atr_val=atr15, unmitigated=ZONE_REQUIRE_UNMITIGATED)
+    ob = detect_order_block(c15, direction, OB_LOOKBACK, max_bars_old=ZONE_MAX_BARS_OLD,
+                            unmitigated=ZONE_REQUIRE_UNMITIGATED)
+    fvg_hit = bool(fvg) and zone_near(price, fvg["low"], fvg["high"], tol)
+    ob_hit = bool(ob) and zone_near(price, ob["low"], ob["high"], tol)
+    if not (fvg_hit or ob_hit):
+        return _wait(["No zone at price"], market, price, spread)
 
-    sw_b = detect_liquidity_sweep(c15, "BUY", SWEEP_LOOKBACK)
-    sw_s = detect_liquidity_sweep(c15, "SELL", SWEEP_LOOKBACK)
-    if sw_b and (not sw_s or sw_b["index"] >= sw_s["index"]): bull += 2; rb.append("Swept Low")
-    elif sw_s: bear += 2; rs.append("Swept High")
+    # --- scoring ---
+    score = 0
+    reasons = ["H1 %s" % h1_trend]
+    zone_names = []
+    if fvg_hit: score += 2; reasons.append("FVG at price"); zone_names.append("FVG")
+    if ob_hit: score += 2; reasons.append("OB at price"); zone_names.append("OB")
 
-    rsi_val = rsi([c["c"] for c in c5], RSI_PERIOD)
-    if rsi_val:
-        if 52 < rsi_val < 72: bull += 2; rb.append("RSI Bullish")
-        elif 28 < rsi_val < 48: bear += 2; rs.append("RSI Bearish")
-        elif 48 <= rsi_val <= 52: bull += 1; bear += 1
+    sweep = detect_liquidity_sweep(c15, direction, SWEEP_LOOKBACK, max_bars_old=SWEEP_MAX_BARS_OLD)
+    if sweep: score += 2; reasons.append("Recent sweep")
 
-    atr_val = atr(c5, ATR_PERIOD)
-    if not atr_val or atr_val <= 0:
-        return _wait(["ATR not ready"], market, price, spread, bull, bear)
-    
-    avg_range = sum(c["h"] - c["l"] for c in c5[-100:]) / 100.0
-    if 0.5 * avg_range <= atr_val <= 2.5 * avg_range:
-        bull += 1; bear += 1
+    if m15_trend == h1_trend: score += 1; reasons.append("M15 aligned")
 
-    if bull > bear: direction, score, reasons = "BUY", bull, rb
-    elif bear > bull: direction, score, reasons = "SELL", bear, rs
-    else: return _wait(["Tied"], market, price, spread, bull, bear)
+    closes5 = [c["c"] for c in c5]
+    ema5 = ema(closes5, EMA_FAST)
+    last = c5[-1]
+    if ema5 is not None:
+        if direction == "BUY" and last["c"] > last["o"] and last["c"] > ema5:
+            score += 2; reasons.append("M5 trigger")
+        elif direction == "SELL" and last["c"] < last["o"] and last["c"] < ema5:
+            score += 2; reasons.append("M5 trigger")
 
-    # --- فلتر الترند المزدوج (H1 + M15) ---
-    if direction == "BUY" and (h1_trend == "BEARISH" or m15_trend == "BEARISH"):
-        return _wait(["Blocked: BUY against H1/M15 BEARISH"], market, price, spread, bull, bear)
-    if direction == "SELL" and (h1_trend == "BULLISH" or m15_trend == "BULLISH"):
-        return _wait(["Blocked: SELL against H1/M15 BULLISH"], market, price, spread, bull, bear)
+    rsi_val = rsi(closes5, RSI_PERIOD)
+    if rsi_val is not None:
+        if direction == "BUY" and 40 < rsi_val < 70: score += 1; reasons.append("RSI ok")
+        elif direction == "SELL" and 30 < rsi_val < 60: score += 1; reasons.append("RSI ok")
 
-    required = config.MIN_SIGNAL_SCORE
+    bull = score if direction == "BUY" else 0
+    bear = score if direction == "SELL" else 0
+    required = REQUIRED_SCORE
     if score < required:
         return _wait(["Score %d < %d" % (score, required)], market, price, spread, bull, bear, required)
 
-    d = 1 if direction == "BUY" else -1
+    # --- SL behind structure; skip (do not squeeze) if too wide ---
     entry = ask if d == 1 else bid
+    buf = SL_BUFFER_ATR * atr5
+    min_risk = config.MIN_SL_PIPS * config.PIP
+    max_risk = config.MAX_SL_PIPS * config.PIP
 
     if d == 1:
-        recent_low = swing_low(c5, 20) or (entry - config.MIN_SL_PIPS * config.PIP)
-        sl = min(recent_low - atr_val * ATR_SL_MULT, entry - config.MIN_SL_PIPS * config.PIP)
+        lows = [z["low"] for z, hit in ((fvg, fvg_hit), (ob, ob_hit)) if hit]
+        sw = swing_low(c5, SL_SWING_BARS)
+        if sw is not None: lows.append(sw)
+        sl = min(lows) - buf
         risk = entry - sl
-        if risk > config.MAX_SL_PIPS * config.PIP:
-            risk = config.MAX_SL_PIPS * config.PIP
-            sl = entry - risk
+        if risk < min_risk:
+            risk = min_risk; sl = entry - risk
     else:
-        recent_high = swing_high(c5, 20) or (entry + config.MIN_SL_PIPS * config.PIP)
-        sl = max(recent_high + atr_val * ATR_SL_MULT, entry + config.MIN_SL_PIPS * config.PIP)
+        highs = [z["high"] for z, hit in ((fvg, fvg_hit), (ob, ob_hit)) if hit]
+        sw = swing_high(c5, SL_SWING_BARS)
+        if sw is not None: highs.append(sw)
+        sl = max(highs) + buf
         risk = sl - entry
-        if risk > config.MAX_SL_PIPS * config.PIP:
-            risk = config.MAX_SL_PIPS * config.PIP
-            sl = entry + risk
+        if risk < min_risk:
+            risk = min_risk; sl = entry + risk
+
+    if risk > max_risk:
+        return _wait(["SL too wide"], market, price, spread, bull, bear, required)
 
     r = lambda x: round(x, config.DIGITS)
     return {
@@ -146,8 +190,10 @@ def analyze(snap, bid, ask):
         "risk_pips": round(risk / config.PIP, 2),
         "score": score, "raw_bull_score": bull, "raw_bear_score": bear,
         "required_score": required, "direction_chosen": direction,
-        "confidence": min(10, max(1, int(round(score * 10.0 / 13.0)))),
-        "quality": "Aligned" if h1_trend != "NEUTRAL" else "Counter-trend",
-        "setup": "Multi-engine %s" % direction, "entry_type": "MARKET",
+        "confidence": min(10, max(1, int(round(score * 10.0 / MAX_SCORE)))),
+        "quality": "Aligned" if m15_trend == h1_trend else "Pullback",
+        "setup": "Pullback %s (%s)" % (direction, "+".join(zone_names)),
+        "entry_type": "MARKET", "hour_utc": hour,
         "reasons": reasons, "market": market, "parts": [], "time": time.time(),
-        }
+    }
+    
