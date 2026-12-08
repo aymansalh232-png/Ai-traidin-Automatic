@@ -415,6 +415,30 @@ def stats(trades, base, risk_percent=1.0):
     }
 
 
+def report_split(trades, t0, t1, parts, base, risk_percent):
+    """Print results for `parts` equal time slices of the tested period."""
+    parts = max(2, int(parts))
+    step = (t1 - t0) / float(parts)
+    log("\nSPLIT TEST (%d equal time periods, same settings in all):" % parts)
+    profitable, tested = 0, 0
+    for k in range(parts):
+        a, b = t0 + k * step, t0 + (k + 1) * step
+        last = (k == parts - 1)
+        part = [t for t in trades if a <= t["open_t"] and (t["open_t"] < b or last)]
+        label = "  part %d/%d (%s -> %s)" % (k + 1, parts, fmt_ts(a), fmt_ts(b))
+        st_ = stats(part, base, risk_percent)
+        if st_["n"] == 0:
+            log("%s: no trades" % label)
+            continue
+        tested += 1
+        if st_["avg_r"] > 0: profitable += 1
+        log("%s" % label)
+        log("    trades: %d | win rate: %.1f%% | PF: %.2f | avg R: %+.2f | total: %+.1f R | max DD: %.1f R"
+            % (st_["n"], st_["win_rate"], st_["pf"], st_["avg_r"], st_["total_r"], st_["max_dd_r"]))
+    log("  profitable periods: %d of %d" % (profitable, tested))
+    log("  (few trades per period = wide error margin; look for consistency, not exact numbers)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--strategies", default="strategy")
@@ -427,6 +451,8 @@ def main():
     ap.add_argument("--capital", type=float, default=10000.0)
     ap.add_argument("--risk-percent", type=float, default=1.0)
     ap.add_argument("--out", "--output", default="bt_out", dest="out")
+    ap.add_argument("--split", type=int, nargs="?", const=2, default=0,
+                    help="also report results for N equal time periods (default 2 halves)")
     ap.add_argument("--cached", action="store_true",
                     help="reuse candles saved in bt_data/ (same data for every run)")
     args = ap.parse_args()
@@ -489,11 +515,16 @@ def main():
         log("  max drawdown: %.1f R | longest losing streak: %d" % (full["max_dd_r"], full["max_streak"]))
         log("  with %.1f%% risk/trade: %+.1f%% return, max drawdown %.1f%%" % (args.risk_percent, full["ret_1pct"], full["dd_1pct"]))
 
+        if args.split and args.split >= 2:
+            wu = getattr(mod, "WARMUP", 2600)
+            bars_ = data[base]
+            report_split(trades, bars_[wu]["t"], bars_[-1]["t"] + TF_SEC[base],
+                         args.split, base, args.risk_percent)
+
     return 0
 
 if __name__ == "__main__":
     try: sys.exit(main())
     except SystemExit: raise
     except Exception as e:
-        import traceback; log("ERROR: %s" % e); log(traceback.format_exc()); sys.exit(1)
-            
+        import traceback; log("ERROR: %s" % e); lo
