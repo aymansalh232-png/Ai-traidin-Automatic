@@ -15,8 +15,8 @@ MARKET_24_7 = False
 MAX_VALID_SPREAD = 10.0
 
 # Backtest defaults (required by backtest.py)
-BT_DEFAULT_SPREAD = 2.5
-BT_DEFAULT_SLIP = 0.5
+BT_DEFAULT_SPREAD = 0.4 
+BT_DEFAULT_SLIP = 0.1
 
 # ------------------------------------------------------------------
 # Timeframes
@@ -74,9 +74,9 @@ ATR_HIGH_PERCENTILE = 95.0
 ATR_LOOKBACK_REGIME = 200
 
 # Session filter (UTC hours) — DISABLED for now
-SESSION_ENABLED = False
-SESSION_START_HOUR = 0
-SESSION_END_HOUR = 24
+SESSION_ENABLED = True
+SESSION_START_HOUR = 7
+SESSION_END_HOUR = 17
 
 # News blackout file
 NEWS_BLACKOUT_FILE = "news_blackout.json"
