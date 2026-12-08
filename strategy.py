@@ -1,4 +1,4 @@
-"""Strategy with 13-point scoring + valid FVG/OB detection. No gates."""
+"""Strategy with 13-point scoring + H1/M15 double trend filter."""
 import time
 import config
 from indicators import (
@@ -76,24 +76,19 @@ def analyze(snap, bid, ask):
     elif m15_trend == "BEARISH": bear += 2; rs.append("M15 BEARISH")
     else: bull += 1; bear += 1
 
-    # Valid FVG (recent + unmitigated)
-    fvg_b = detect_fvg(c15, "BUY", FVG_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
-    fvg_s = detect_fvg(c15, "SELL", FVG_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
+    fvg_b = detect_fvg(c15, "BUY", FVG_LOOKBACK)
+    fvg_s = detect_fvg(c15, "SELL", FVG_LOOKBACK)
     if fvg_b: bull += 2; rb.append("Bullish FVG")
     elif fvg_s: bear += 2; rs.append("Bearish FVG")
 
-    # Valid OB (recent + unmitigated)
-    ob_b = detect_order_block(c15, "BUY", OB_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
-    ob_s = detect_order_block(c15, "SELL", OB_LOOKBACK, max_bars_old=config.ZONE_MAX_BARS_OLD)
-    if ob_b and (not ob_s or ob_b["index"] >= ob_s["index"]):
-        bull += 2; rb.append("Bullish OB")
+    ob_b = detect_order_block(c15, "BUY", OB_LOOKBACK)
+    ob_s = detect_order_block(c15, "SELL", OB_LOOKBACK)
+    if ob_b and (not ob_s or ob_b["index"] >= ob_s["index"]): bull += 2; rb.append("Bullish OB")
     elif ob_s: bear += 2; rs.append("Bearish OB")
 
-    # Recent sweep
-    sw_b = detect_liquidity_sweep(c15, "BUY", SWEEP_LOOKBACK, config.SWEEP_MAX_BARS_OLD)
-    sw_s = detect_liquidity_sweep(c15, "SELL", SWEEP_LOOKBACK, config.SWEEP_MAX_BARS_OLD)
-    if sw_b and (not sw_s or sw_b["index"] >= sw_s["index"]):
-        bull += 2; rb.append("Swept Low")
+    sw_b = detect_liquidity_sweep(c15, "BUY", SWEEP_LOOKBACK)
+    sw_s = detect_liquidity_sweep(c15, "SELL", SWEEP_LOOKBACK)
+    if sw_b and (not sw_s or sw_b["index"] >= sw_s["index"]): bull += 2; rb.append("Swept Low")
     elif sw_s: bear += 2; rs.append("Swept High")
 
     rsi_val = rsi([c["c"] for c in c5], RSI_PERIOD)
@@ -114,11 +109,11 @@ def analyze(snap, bid, ask):
     elif bear > bull: direction, score, reasons = "SELL", bear, rs
     else: return _wait(["Tied"], market, price, spread, bull, bear)
 
-    # فلتر الترند: منع التداول ضد H1 فقط (كما في النسخة الرابحة)
-    if direction == "BUY" and h1_trend == "BEARISH":
-        return _wait(["Blocked: BUY against H1 BEARISH"], market, price, spread, bull, bear)
-    if direction == "SELL" and h1_trend == "BULLISH":
-        return _wait(["Blocked: SELL against H1 BULLISH"], market, price, spread, bull, bear)
+    # --- فلتر الترند المزدوج (H1 + M15) ---
+    if direction == "BUY" and (h1_trend == "BEARISH" or m15_trend == "BEARISH"):
+        return _wait(["Blocked: BUY against H1/M15 BEARISH"], market, price, spread, bull, bear)
+    if direction == "SELL" and (h1_trend == "BULLISH" or m15_trend == "BULLISH"):
+        return _wait(["Blocked: SELL against H1/M15 BULLISH"], market, price, spread, bull, bear)
 
     required = config.MIN_SIGNAL_SCORE
     if score < required:
@@ -155,4 +150,4 @@ def analyze(snap, bid, ask):
         "quality": "Aligned" if h1_trend != "NEUTRAL" else "Counter-trend",
         "setup": "Multi-engine %s" % direction, "entry_type": "MARKET",
         "reasons": reasons, "market": market, "parts": [], "time": time.time(),
-    }
+        }
