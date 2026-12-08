@@ -26,8 +26,8 @@ jobs:
           python backtest.py \
             --capital 10000 \
             --risk-percent 1.0 \
-            --spread 2.5 \
-            --slippage 0.5 \
+            --spread 0.4 \
+            --slippage 0.1 \
             --out bt_out
       
       - name: Upload Results
